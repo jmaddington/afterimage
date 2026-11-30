@@ -300,8 +300,8 @@ struct Shared {
     waiting_tries: Mutex<HashMap<PathBuf, u32>>,
     /// The model couldn't be reached for a sealed picture: none is tried again before this.
     waiting_put_off: Mutex<Instant>,
-    /// How long steps took, not yet written down (developer mode). Taken alone.
-    timed: Mutex<Vec<Timing>>,
+    /// How long steps took, not yet written down (developer mode), each with when it began. Taken alone.
+    timed: Mutex<Vec<(i64, Timing)>>,
     /// Model key -> how many requests it answers at once, and when that was learnt. Taken alone.
     slots: Mutex<HashMap<String, (Instant, u32)>>,
     /// Pictures being described right now, so two describers never take the same one. Lock order: this, then store.
@@ -661,7 +661,7 @@ impl Engine {
         let mut doing = lock(&self.s.now_doing);
         let store = lock(&self.s.store);
         store.dev_forget(from, to)?;
-        lock(&self.s.timed).retain(|t| !(from..to).contains(&t.at));
+        lock(&self.s.timed).retain(|(began, t)| !(from..to).contains(&t.at) && !(from..to).contains(began));
         store.timing_forget(from, to)?;
         store.activity_forget(from, to)?;
         lock(&self.s.cleared).clear();
@@ -892,7 +892,8 @@ impl Shared {
         let slots = if model.is_empty() { 0 } else { self.slots_of(model) };
         let mut b = lock(&self.timed);
         if b.len() < 20_000 {
-            b.push(Timing { at: now_ms(), op: op.into(), ms: started.elapsed().as_millis() as u64, ok, model: model.into(), host, effort: if model.is_empty() { String::new() } else { effort.into() }, pixels, lines: lines as u32, requests: requests as u32, slots });
+            let (at, ms) = (now_ms(), started.elapsed().as_millis() as u64);
+            b.push((at - ms as i64, Timing { at, op: op.into(), ms, ok, model: model.into(), host, effort: if model.is_empty() { String::new() } else { effort.into() }, pixels, lines: lines as u32, requests: requests as u32, slots }));
         }
     }
 
@@ -902,14 +903,15 @@ impl Shared {
         if rows.is_empty() {
             return;
         }
-        // Lock order: store, then config. Forgotten while it was waiting to be written: not written.
+        // Lock order: store, then config. A step that was under way when its time was forgotten is not written:
+        // it ended after the request, but it was about something the request took away.
         let store = lock(&self.store);
         if !lock(&self.config).developer {
             return;
         }
         let rows: Vec<Timing> = {
             let forgotten = lock(&self.forgotten);
-            rows.into_iter().filter(|t| !forgotten.iter().any(|x| (x.from..x.to).contains(&t.at) && t.at <= x.asked)).collect()
+            rows.into_iter().filter(|(began, _)| !forgotten.iter().any(|x| (x.from..x.to).contains(began) && *began <= x.asked)).map(|(_, t)| t).collect()
         };
         if let Err(e) = store.timing_add(&rows) {
             log::error!("timings couldn't be written: {e} [AIMG-TIMED]");
