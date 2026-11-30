@@ -65,6 +65,8 @@ import Observation
     public var idleReasoning: String { didSet { save("idleReasoning", idleReasoning) } }
     /// Labs: leave the model alone until nobody is at the Mac. Pictures taken meanwhile wait sealed on disk.
     public var deferAI: Bool { didSet { save("deferAI", deferAI) } }
+    /// The most disk the encrypted waiting screenshots may take, in GB. Past it the oldest are dropped.
+    public var waitingGB: Int { didSet { save("waitingGB", waitingGB) } }
     /// Minutes without a key or the pointer before the Mac counts as left alone.
     public var idleMinutes: Int { didSet { save("idleMinutes", idleMinutes) } }
     public var onboarded: Bool { didSet { save("onboarded", onboarded) } }
@@ -110,6 +112,7 @@ import Observation
         idleModel = get("idleModel", "")
         idleReasoning = get("idleReasoning", "off")
         deferAI = get("deferAI", false)
+        waitingGB = get("waitingGB", 20)
         idleMinutes = get("idleMinutes", 3)
         onboarded = get("onboarded", false)
         recording = get("recording", true)
@@ -202,6 +205,6 @@ import Observation
                detail: Self.detail(describeDetail, developer: developer), customLong: customLong,
                customTokens: UInt32(clamping: customTokens), customChars: UInt32(clamping: customChars), customEdge: UInt32(clamping: customEdge),
                reasoning: developer ? reasoning : "off",
-               idleModel: idlePass && describe != "never" ? idleModel : "", idleReasoning: idleReasoning, deferAi: deferAI)
+               idleModel: idlePass && describe != "never" ? idleModel : "", idleReasoning: idleReasoning, deferAi: deferAI, waitingMaxBytes: UInt64(min(max(1, waitingGB), 500)) * 1_000_000_000)
     }
 }

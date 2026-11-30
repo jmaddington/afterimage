@@ -217,13 +217,16 @@ private struct IntelligenceSettings: View {
                     }
                 }
                 Toggle("Use the model only while I'm away", isOn: $settings.deferAI)
+                if settings.deferAI {
+                    Stepper("Keep up to \(settings.waitingGB) GB waiting", value: $settings.waitingGB, in: 1...500)
+                }
                 if settings.idlePass || settings.deferAI {
                     Stepper("Away means \(settings.idleMinutes) minute\(settings.idleMinutes == 1 ? "" : "s") without a key or the pointer", value: $settings.idleMinutes, in: 1...60)
                 }
             } header: {
                 Text("🧪 Labs")
             } footer: {
-                Text("Experiments that may change or go. Only while I'm away: nothing is sent to the model while you work. Each screenshot is encrypted (AES-256, key in your Keychain) and set aside, out of the library and search, until you have been away that long; then it is checked for secrets, saved and described as usual. It stops when you come back. Up to 4 GB can wait; past that the oldest are dropped. Second pass: while nobody is at the Mac and it is plugged in, a second model, which can be bigger and slower, writes a fuller account of each saved picture, newest first. It stops when you come back.").foregroundStyle(.secondary)
+                Text("Experiments that may change or go. Only while I'm away: nothing is sent to the model while you work. Each screenshot is encrypted (AES-256, key in your Keychain) and set aside, out of the library and search, until you have been away that long; then it is checked for secrets, saved and described as usual. It stops when you come back. Past the amount set here, the oldest waiting screenshots are dropped unchecked. Second pass: while nobody is at the Mac and it is plugged in, a second model, which can be bigger and slower, writes a fuller account of each saved picture, newest first. It stops when you come back.").foregroundStyle(.secondary)
             }
             Section {
                 Toggle("Developer mode", isOn: $settings.developer)
