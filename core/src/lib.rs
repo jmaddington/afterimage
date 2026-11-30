@@ -935,15 +935,20 @@ impl Shared {
         self.busy.store(true, SeqCst);
         // AIDEV-NOTE: privacy-critical. Only the model's reading is done side by side. Hiding and saving follow one
         // AIDEV-NOTE: picture at a time, oldest first, so what one gives away is still hidden in the next (`recent_secrets`).
+        let together = opened.len();
         let pres: Vec<Pre> = std::thread::scope(|sc| {
             let asked: Vec<_> = opened
                 .iter()
-                .map(|(_, f)| sc.spawn(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.precheck(f)))))
+                .map(|(_, f)| sc.spawn(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.precheck(f, together)))))
                 .collect();
-            let failed = || Pre { found: Vec::new(), checked: Err("the check couldn't be made".into()), tape: lm::Tape::default() };
+            let failed = || Pre { found: Vec::new(), checked: Err("the check couldn't be made".into()), calls: Vec::new() };
             asked.into_iter().map(|t| t.join().ok().and_then(|r| r.ok()).unwrap_or_else(failed)).collect()
         });
         for ((e, mut f), pre) in opened.into_iter().zip(pres) {
+            // Somebody came back, or the app is closing: the rest stay sealed for next time.
+            if self.held() || lock(&self.queue).stop {
+                break;
+            }
             let arrived = {
                 let mut q = lock(&self.queue);
                 q.arrived += 1;
@@ -958,7 +963,7 @@ impl Shared {
                 })
             };
             let mut result = run(&mut f, true);
-            let mut done = true;
+            let (mut done, mut away) = (true, false);
             if result.is_err() && !f.rgba.is_empty() {
                 // Not checked. Only with the model there, loaded and answering is that this picture's doing and counted
                 // against it. LM Studio up without the model is no different from LM Studio off: everything stays sealed.
@@ -969,6 +974,7 @@ impl Shared {
                     *n += reachable as u32;
                     *n
                 };
+                away = !reachable;
                 if tries < 3 {
                     *lock(&self.waiting_put_off) = Instant::now() + Duration::from_secs(if reachable { 3 } else { 30 });
                     done = false;
@@ -995,7 +1001,7 @@ impl Shared {
                 any = true;
             }
             lock(&self.queue).in_hand = None;
-            if !done {
+            if away {
                 // The rest were asked in the same moment and fared the same: they stay sealed for the next try.
                 break;
             }
@@ -1078,7 +1084,7 @@ impl Shared {
     }
 
     /// Ask the model about every line it hasn't already cleared. Err means "not checked".
-    fn ai_hits(&self, c: &Config, tape: &mut lm::Tape, lines: &[TextLine], known: &[Hit], hits: &mut Vec<Hit>) -> Result<(), lm::LmError> {
+    fn ai_hits(&self, c: &Config, tape: &mut lm::Tape, lines: &[TextLine], known: &[Hit], hits: &mut Vec<Hit>, alongside: usize) -> Result<(), lm::LmError> {
         let keys: Vec<u64> = (0..lines.len()).map(|i| self.line_key(lines, i)).collect();
         let todo: Vec<usize> = {
             let clean = lock(&self.clean);
@@ -1127,7 +1133,9 @@ impl Shared {
         // As many at once as the model answers at once. Each writes to a list of its own; all of them are joined,
         // in order, whatever went wrong with any, so nothing found is thrown away.
         let mut failed = None;
-        for batch in chunks.chunks(self.slots_of(&c.model).max(1) as usize) {
+        // `alongside`: how many pictures are being asked about at this moment. Together they get the model's places,
+        // not each all of them: a request waiting its turn is still on the clock.
+        for batch in chunks.chunks((self.slots_of(&c.model) as usize / alongside.max(1)).max(1)) {
             let answers: Vec<(Vec<Hit>, HashSet<usize>, Result<(), lm::LmError>)> = std::thread::scope(|sc| {
                 let asked: Vec<_> = batch
                     .iter()
@@ -1213,13 +1221,13 @@ impl Shared {
 
     /// The model's check of a frame and nothing else: no hiding, no saving. For frames checked side by side.
     // AIDEV-NOTE: privacy-critical. Sends exactly what `process` would send (own lines, rule finds masked).
-    fn precheck(&self, f: &Frame) -> Pre {
+    fn precheck(&self, f: &Frame, alongside: usize) -> Pre {
         let c = lock(&self.config).clone();
         let Laid { all, own, hits, .. } = lay_out(f);
         let known: Vec<Hit> = hits.iter().filter(|h| h.line < own).cloned().collect();
         let (mut found, mut tape) = (Vec::new(), lm::Tape::default());
-        let checked = self.ai_hits(&c, &mut tape, &all[..own], &known, &mut found).map_err(|e| e.to_string());
-        Pre { found, checked, tape }
+        let checked = self.ai_hits(&c, &mut tape, &all[..own], &known, &mut found, alongside).map_err(|e| e.to_string());
+        Pre { found, checked, calls: take(&tape) }
     }
 
     fn process_with(&self, f: &mut Frame, arrived: u64, require_ai: bool, pre: Option<&Pre>) -> Result<(), String> {
@@ -1246,11 +1254,12 @@ impl Shared {
         let checked = match pre {
             // Asked already, alongside others: the answer is used as it came.
             Some(p) => {
-                *tape = p.tape.clone();
+                // A copy: each run logs what was said, and logging empties its tape.
+                *tape = Arc::new(Mutex::new(p.calls.clone()));
                 found = p.found.clone();
                 p.checked.clone()
             }
-            None => self.ai_hits(&c, tape, &all[..own], &known, &mut found).map_err(|e| e.to_string()),
+            None => self.ai_hits(&c, tape, &all[..own], &known, &mut found, 1).map_err(|e| e.to_string()),
         };
         hits.extend(found);
         if windowed {
@@ -1407,7 +1416,8 @@ fn lay_out(f: &Frame) -> Laid {
 struct Pre {
     found: Vec<Hit>,
     checked: Result<(), String>,
-    tape: lm::Tape,
+    /// What was said to the model and what it said back, for the developer log.
+    calls: Vec<lm::Call>,
 }
 
 const HINT: &str = "empty-field";

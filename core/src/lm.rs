@@ -21,6 +21,7 @@ pub enum LmError {
 
 /// One exchange with LM Studio, held in memory until it's known what may be written down.
 /// AIDEV-NOTE: privacy-critical. Raw: may hold secrets the model was only then finding. `devlog` redacts before disk.
+#[derive(Clone)]
 pub struct Call {
     pub path: &'static str,
     pub at: i64,
