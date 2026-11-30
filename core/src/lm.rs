@@ -68,6 +68,28 @@ pub fn thinking_room(level: &str) -> u32 {
     [0, 1500, 4000, 8000][rank(level) as usize]
 }
 
+/// The least a model must be loaded with for the secret check and a brief description.
+pub const FLOOR: u32 = 8192;
+
+/// Whether a model loaded with `had` has to be loaded again before it is used.
+// AIDEV-NOTE: only below FLOOR. A model another program loaded bigger or smaller than these settings would like is
+// AIDEV-NOTE: shared as it is: loading it again threw the other program's copy out, and it loaded its own back.
+fn too_small(had: Option<u32>) -> bool {
+    had.is_some_and(|c| c < FLOOR)
+}
+
+/// The thinking levels that leave room for the answer in a model loaded with `had`. None fit: the least it has.
+// AIDEV-NOTE: privacy-critical. Thinking that fills the model's space cuts the secret check's answer off.
+fn fitting(allowed: &[String], had: Option<u32>) -> Vec<String> {
+    let Some(had) = had else { return allowed.to_vec() };
+    let fit: Vec<String> = allowed.iter().filter(|l| FLOOR + thinking_room(l) <= had).cloned().collect();
+    if !fit.is_empty() {
+        return fit;
+    }
+    let least = allowed.iter().map(|l| rank(l)).min();
+    allowed.iter().filter(|l| Some(rank(l)) == least).cloned().collect()
+}
+
 /// A level as the chat API spells it.
 fn spelled(level: &str) -> &str {
     match level {
@@ -299,7 +321,7 @@ impl Lm {
     fn thinking(&self, model: &str) -> (Option<String>, u32) {
         match self.models().ok().and_then(|ms| ms.into_iter().find(|m| m.key == model)) {
             Some(m) => {
-                let level = effort(&self.effort, &m.reasoning);
+                let level = effort(&self.effort, &fitting(&m.reasoning, m.context));
                 let room = level.as_deref().map_or(0, thinking_room);
                 (level, room)
             }
@@ -326,7 +348,7 @@ impl Lm {
             .collect())
     }
 
-    /// Load with a small context unless already loaded. Returns true if this call loaded it.
+    /// Use the model as it is loaded, or load it with a small context. Returns true if this call loaded it.
     /// AIDEV-NOTE: JIT loading would use the model's max context (262k on Gemma 4), which can eat RAM on GGUF.
     pub fn ensure_loaded(&self, key: &str, context: u32) -> Result<bool, LmError> {
         let ms = self.models()?;
@@ -342,9 +364,9 @@ impl Lm {
         let room = effort(&self.effort, &m.reasoning).as_deref().map_or(0, thinking_room);
         let context = if room == 0 { context } else { [8192, 16_384, 32_768].into_iter().find(|c| *c >= context + room).unwrap_or(32_768) };
         if m.loaded {
-            // AIDEV-NOTE: a model answers at the size it was loaded with. Too small for what is asked of it now (a fuller
-            // AIDEV-NOTE: description): loaded again, whoever loaded it, or every such description would be cut off.
-            if !m.context.is_some_and(|c| c < context) {
+            // AIDEV-NOTE: a model answers at the size it was loaded with. Below FLOOR the secret check itself would be
+            // AIDEV-NOTE: cut off, so it is loaded again, whoever loaded it. At or above it, it is shared as it is.
+            if !too_small(m.context) {
                 return Ok(false);
             }
             self.unload(key)?;
@@ -644,6 +666,23 @@ mod tests {
         assert_eq!(super::effort("high", &[]), None);
         assert_eq!((super::thinking_room("off"), super::thinking_room("low"), super::thinking_room("on")), (0, 1500, 8000));
         assert_eq!((super::spelled("off"), super::spelled("on"), super::spelled("medium")), ("none", "high", "medium"));
+    }
+
+    #[test]
+    fn a_model_somebody_else_loaded_is_used_as_it_is() {
+        // Loaded with room for the secret check: never loaded a second time, whatever the settings would like.
+        assert!(!super::too_small(Some(8192)) && !super::too_small(Some(262_144)) && !super::too_small(None));
+        assert!(super::too_small(Some(4096)));
+        let o = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let wide = o(&["off", "low", "medium", "high"]);
+        // Thinking is kept to what fits beside the answer in the size it has.
+        assert_eq!(super::fitting(&wide, Some(8192)), o(&["off"]));
+        assert_eq!(super::fitting(&wide, Some(16_384)), o(&["off", "low", "medium", "high"]));
+        assert_eq!(super::fitting(&wide, Some(12_288)), o(&["off", "low", "medium"]));
+        assert_eq!(super::fitting(&wide, None), wide);
+        // Can't be switched off: the least it has.
+        assert_eq!(super::fitting(&o(&["low", "medium", "high"]), Some(8192)), o(&["low"]));
+        assert_eq!(super::fitting(&[], Some(8192)), Vec::<String>::new());
     }
 
     #[test]

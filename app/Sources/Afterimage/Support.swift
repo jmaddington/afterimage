@@ -70,7 +70,7 @@ enum Words {
         switch choice {
         case "detailed": "A full account of each picture in place of the few sentences. Several times slower. Pictures already described keep what they have."
         case "both": "The few sentences, and a full account beside them. Two requests a picture, so the slowest. Pictures already described keep what they have."
-        case "custom": "One description made with these numbers. The model is loaded again with room for them."
+        case "custom": "One description made with these numbers. A model already loaded in LM Studio is used at the size it has, so long ones may be cut off."
         default: "Three to five sentences a picture."
         }
     }

@@ -92,6 +92,9 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   model; the API spells them none/minimal/low/medium/high). Thinking gets room in answer length, time limit and context.
   A model without vision describes from the words alone. Compare models: `afterimage-checks compare` (see Compare.swift).
 
+- Model loading (`lm::ensure_loaded`): a model already loaded with 8K context or more (`lm::FLOOR`) is used as it is, whoever
+  loaded it and whatever the settings would like; below that it is loaded again. Not loaded: loaded at the size the settings
+  need (8K by default). Thinking is kept to what fits the loaded size (`lm::fitting`).
 - Labs (Settings section "🧪 Labs"): experiments. Second pass when idle (`idlePass`, `idleModel`): `deepen_one` in the
   background loop writes `shots.detail` with a second model while `Engine::set_idle(true)` (the app says so every 5 s from
   `Session.idleSeconds`), on power; `shots.deep` marks done (1) or given up (2). Live: `AFTERIMAGE_IDLE_MODEL=<key>` with seed.
