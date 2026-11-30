@@ -17,6 +17,8 @@ pub const CAP_BYTES: u64 = 4 << 30;
 
 /// All of a frame but its pixels.
 #[derive(Serialize, Deserialize)]
+// AIDEV-NOTE: `context` is the text of the other windows open at the time. It stays in this file, sealed, until the
+// AIDEV-NOTE: picture is checked: shutting one of those apps out removes its own waiting pictures, not this text (afterimage-4lw follow-up).
 pub struct Rest {
     pub lines: Vec<TextLine>,
     pub moment: Moment,
