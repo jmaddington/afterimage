@@ -63,6 +63,8 @@ import Observation
     public var idlePass: Bool { didSet { save("idlePass", idlePass) } }
     public var idleModel: String { didSet { save("idleModel", idleModel) } }
     public var idleReasoning: String { didSet { save("idleReasoning", idleReasoning) } }
+    /// Labs: leave the model alone until nobody is at the Mac. Pictures taken meanwhile wait sealed on disk.
+    public var deferAI: Bool { didSet { save("deferAI", deferAI) } }
     /// Minutes without a key or the pointer before the Mac counts as left alone.
     public var idleMinutes: Int { didSet { save("idleMinutes", idleMinutes) } }
     public var onboarded: Bool { didSet { save("onboarded", onboarded) } }
@@ -107,6 +109,7 @@ import Observation
         idlePass = get("idlePass", false)
         idleModel = get("idleModel", "")
         idleReasoning = get("idleReasoning", "off")
+        deferAI = get("deferAI", false)
         idleMinutes = get("idleMinutes", 3)
         onboarded = get("onboarded", false)
         recording = get("recording", true)
@@ -199,6 +202,6 @@ import Observation
                detail: Self.detail(describeDetail, developer: developer), customLong: customLong,
                customTokens: UInt32(clamping: customTokens), customChars: UInt32(clamping: customChars), customEdge: UInt32(clamping: customEdge),
                reasoning: developer ? reasoning : "off",
-               idleModel: idlePass && describe != "never" ? idleModel : "", idleReasoning: idleReasoning)
+               idleModel: idlePass && describe != "never" ? idleModel : "", idleReasoning: idleReasoning, deferAi: deferAI)
     }
 }

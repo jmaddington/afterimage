@@ -50,7 +50,7 @@ extension Shot {
     let engine: Engine
     /// Where the library is kept.
     let library: URL
-    private let host = ImageHost()
+    private let host: ImageHost
 
     var shots: [Shot] = []
     var groups: [DayGroup] = []
@@ -88,6 +88,8 @@ extension Shot {
         var v = URLResourceValues()
         v.isExcludedFromBackup = true
         try? root.setResourceValues(v)
+        // The person's own library: the key for waiting pictures is in their Keychain. A throwaway one keeps its own.
+        host = ImageHost(vault: env["AFTERIMAGE_HOME"] == nil ? .keychain() : .file(root.appending(path: "waiting.key")))
         do {
             library = root
             engine = try Engine(root: root.path, config: settings.config, host: host)
@@ -431,6 +433,7 @@ extension Shot {
             if let m = missingPermissions.first { return m.cost }
             if let t = lmTrouble { return settings.requireAI ? "\(t), so nothing is being saved" : "\(t), using built-in rules" }
             if status?.busy == true { return "Checking for secrets" }
+            if let n = status?.waiting, n > 0, settings.deferAI { return "\(n) screenshot\(n == 1 ? "" : "s") waiting until you're away" }
             if !recorder.lastNote.isEmpty { return recorder.lastNote }
             if let d = recorder.lastCapture { return "Last captured \(d.formatted(date: .omitted, time: .shortened))" }
             return "Watching"

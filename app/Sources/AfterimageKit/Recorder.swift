@@ -135,7 +135,7 @@ import Observation
         // Whatever else is going on (locked, paused, off): the slow pass hears whether anyone is here.
         if Date().timeIntervalSince(lastIdleCheck) >= 5 {
             lastIdleCheck = Date()
-            engine.setIdle(idle: AppSettings.leftAlone(idleSeconds: Session.idleSeconds, minutes: settings.idleMinutes, enabled: settings.idlePass))
+            engine.setIdle(idle: AppSettings.leftAlone(idleSeconds: Session.idleSeconds, minutes: settings.idleMinutes, enabled: settings.idlePass || settings.deferAI))
             engine.setConditions(onPower: Session.onPower, calm: Session.calm)
         }
         let s = current()

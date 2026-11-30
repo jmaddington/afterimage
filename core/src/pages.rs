@@ -55,7 +55,7 @@ pub struct PageArea {
 }
 
 /// A place to frost whatever is in it.
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, uniffi::Record)]
 pub struct Cover {
     pub kind: SecretKind,
     pub rect: Rect,

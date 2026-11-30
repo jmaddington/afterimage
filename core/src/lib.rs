@@ -13,6 +13,7 @@ pub mod pages;
 mod privacy;
 mod redact;
 mod store;
+mod waiting;
 mod windows;
 
 pub use detect::{Rect, SecretKind, TextLine, Token};
@@ -75,6 +76,22 @@ pub trait HostServices: Send + Sync {
     /// The saved picture as a JPEG for the model, its longest edge no more than `max_edge`.
     fn model_image(&self, path: String, max_edge: u32) -> Result<Vec<u8>, HostError>;
     fn library_changed(&self);
+    /// Seal a picture and what goes with it into one file at `path` that nothing else can read. Returns its size.
+    // AIDEV-NOTE: privacy-critical. The picture is as it was on screen, nothing hidden yet: it must never be written
+    // AIDEV-NOTE: unsealed, and `rest` holds its text and the text of the other windows that were open.
+    fn stash(&self, rgba: Vec<u8>, width: u32, height: u32, stride: u32, rest: Vec<u8>, path: String) -> Result<u64, HostError>;
+    /// Open what `stash` sealed, in memory only.
+    fn unstash(&self, path: String) -> Result<Stashed, HostError>;
+}
+
+/// A sealed picture, opened.
+#[derive(uniffi::Record)]
+pub struct Stashed {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub rest: Vec<u8>,
 }
 
 #[derive(uniffi::Record)]
@@ -92,6 +109,7 @@ pub struct Frame {
     /// A window photographed on its own: the text of everything else that was on screen with it. Used to decide
     /// what to hide in this picture, exactly as if it had all been one picture, and then thrown away.
     // AIDEV-NOTE: privacy-critical. Never stored, never indexed, never sent to the model, never logged.
+    // AIDEV-NOTE: one exception to "never stored": sealed with the frame in the Labs waiting store (`waiting.rs`), never in the clear.
     #[uniffi(default = [])]
     pub context: Vec<TextLine>,
 }
@@ -141,6 +159,9 @@ pub struct Config {
     /// How much the idle model thinks.
     #[uniffi(default = "off")]
     pub idle_reasoning: String,
+    /// Leave the model alone until nobody is at the Mac. Pictures taken meanwhile wait sealed on disk (`waiting`).
+    #[uniffi(default = false)]
+    pub defer_ai: bool,
 }
 
 /// How much a description says.
@@ -192,6 +213,9 @@ pub struct Status {
     pub discard_reason: String,
     pub busy: bool,
     pub describing: bool,
+    /// Pictures sealed on disk until the model may check them.
+    #[uniffi(default = 0)]
+    pub waiting: u32,
 }
 
 /// A request to forget a span of time.
@@ -266,6 +290,10 @@ struct Shared {
     dropped: Mutex<Vec<(String, u64, i64)>>,
     /// Window key -> its title as a saved picture left it. In memory only.
     cleared: Mutex<HashMap<u64, String>>,
+    /// Sealed pictures that couldn't be checked or opened, and how often. Taken alone, never with another lock.
+    waiting_tries: Mutex<HashMap<PathBuf, u32>>,
+    /// The model couldn't be reached for a sealed picture: none is tried again before this.
+    waiting_put_off: Mutex<Instant>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -302,6 +330,7 @@ impl Engine {
                 log::error!("the developer log couldn't be cleared: {e} [AIMG-DEVCLEAR0]");
             }
         }
+        waiting::sweep(&root);
         if let Err(e) = store.sweep_orphans() {
             log::error!("orphan sweep failed: {e} [AIMG-ORPHAN]");
         }
@@ -311,7 +340,7 @@ impl Engine {
             hasher: RandomState::new(), forgotten: Default::default(), loaded_by_us: Default::default(),
             last_lm_use: Mutex::new(Instant::now()), lm_state: Mutex::new(LmState::Unknown), links: Default::default(),
             discarded: AtomicU64::new(0), reason: Default::default(), busy: AtomicBool::new(false),
-            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(),
+            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()),
         });
         for (name, f) in [("afterimage-save", save_loop as fn(Arc<Shared>)), ("afterimage-index", index_loop)] {
             let s = s.clone();
@@ -604,6 +633,8 @@ impl Engine {
         drop(f);
         q.frames.retain(|(_, f)| !(from..to).contains(&f.moment.taken_at));
         drop(q);
+        // Those sealed on disk as well. After the mark above: one being sealed right now sees the mark and removes itself.
+        waiting::remove(&self.s.root, |e| (from..to).contains(&e.taken_at));
         // Held together, in this order, so a sample can't write between the delete and the reset.
         let mut doing = lock(&self.s.now_doing);
         let store = lock(&self.s.store);
@@ -643,8 +674,11 @@ impl Engine {
         d.extend(bundle_ids.into_iter().map(|b| (b, upto, asked)));
         let extra = d.len().saturating_sub(256);
         d.drain(..extra);
+        // Those sealed on disk as well; after the mark, as in `forget`.
+        let apps: Vec<u64> = d.iter().map(|(b, _, _)| waiting::app(b)).collect();
         drop(d);
         drop(q);
+        waiting::remove(&self.s.root, |e| apps.contains(&e.app));
         let mut p = lock(&self.s.prints);
         for k in gone {
             p.remove(&k);
@@ -707,6 +741,7 @@ impl Engine {
             discard_reason: lock(&self.s.reason).clone(),
             busy: self.s.busy.load(SeqCst),
             describing: self.s.describing.load(SeqCst),
+            waiting: waiting::count(&self.s.root),
         }
     }
 
@@ -792,6 +827,117 @@ impl Shared {
         })
     }
 
+    /// The model is being left alone until nobody is at the Mac.
+    fn held(&self) -> bool {
+        lock(&self.config).defer_ai && !self.idle.load(SeqCst)
+    }
+
+    /// Seal a frame on disk for later instead of checking it now. Err: it couldn't be, and here it is back.
+    // AIDEV-NOTE: privacy-critical. Only `host.stash` writes it, sealed. Forgetting and shutting an app out are looked
+    // AIDEV-NOTE: for again once the file exists: either they saw the file, or this sees their mark.
+    fn put_aside(&self, arrived: u64, f: Frame) -> Result<(), Box<Frame>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.root.join(waiting::DIR);
+        let made = std::fs::create_dir_all(&dir).and_then(|_| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)));
+        let rest = waiting::Rest { lines: f.lines, moment: f.moment, display_key: f.display_key, covers: f.covers, context: f.context };
+        let path = waiting::path(&self.root, rest.moment.taken_at, &rest.moment.bundle_id);
+        let sealed = made.map_err(|e| e.to_string()).and_then(|_| serde_json::to_vec(&rest).map_err(|e| e.to_string())).and_then(|bytes| {
+            self.host.stash(f.rgba.clone(), f.width, f.height, f.stride, bytes, path.to_string_lossy().into_owned()).map_err(|e| e.to_string())
+        });
+        if let Err(e) = sealed {
+            let _ = std::fs::remove_file(&path);
+            log::error!("a picture couldn't be put aside and is checked now: {e} [AIMG-WAITPUT]");
+            let waiting::Rest { lines, moment, display_key, covers, context } = rest;
+            return Err(Box::new(Frame { rgba: f.rgba, width: f.width, height: f.height, stride: f.stride, lines, moment, display_key, covers, context }));
+        }
+        let at = rest.moment.taken_at;
+        let app = rest.moment.bundle_id.to_lowercase();
+        let unwanted = lock(&self.forgotten).iter().any(|x| (x.from..x.to).contains(&at) && (arrived <= x.upto || at <= x.asked))
+            || lock(&self.dropped).iter().any(|(b, upto, asked)| *b == app && (arrived <= *upto || at <= *asked));
+        if unwanted {
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
+        }
+        // Too much waiting: the oldest go, as they would from a full queue.
+        for gone in waiting::over(&waiting::list(&self.root), waiting::CAP_BYTES) {
+            if std::fs::remove_file(&gone).is_ok() {
+                self.discarded.fetch_add(1, SeqCst);
+                *lock(&self.reason) = "Too many pictures were waiting for the model".into();
+            }
+        }
+        Ok(())
+    }
+
+    /// Check and save the oldest sealed picture, if the model may be used. True if one was dealt with.
+    // AIDEV-NOTE: privacy-critical. Opened in memory only, then through `process` like any frame. It was promised the
+    // AIDEV-NOTE: model's check, so while the model can't be reached it stays sealed, whatever `require_ai` says.
+    fn next_waiting(&self) -> bool {
+        if self.held() || Instant::now() < *lock(&self.waiting_put_off) {
+            return false;
+        }
+        let Some(e) = waiting::list(&self.root).into_iter().find(|e| lock(&self.waiting_tries).get(&e.path).is_none_or(|n| *n < 6)) else { return false };
+        let opened = self.host.unstash(e.path.to_string_lossy().into_owned()).map_err(|x| x.to_string()).and_then(|st| {
+            let rest: waiting::Rest = serde_json::from_slice(&st.rest).map_err(|x| x.to_string())?;
+            Ok(Frame { rgba: st.rgba, width: st.width, height: st.height, stride: st.stride, lines: rest.lines, moment: rest.moment, display_key: rest.display_key, covers: rest.covers, context: rest.context })
+        });
+        let mut f = match opened {
+            Ok(f) => f,
+            Err(why) => {
+                // The key may only be out of reach for now. Left where it is and passed over for this run after a few
+                // tries; expiry removes it in the end.
+                *lock(&self.waiting_tries).entry(e.path.clone()).or_insert(0) += 2;
+                log::error!("a waiting picture couldn't be opened: {why} [AIMG-WAITOPEN]");
+                return true;
+            }
+        };
+        let c = lock(&self.config).clone();
+        let arrived = {
+            let mut q = lock(&self.queue);
+            q.arrived += 1;
+            q.in_hand = Some(q.arrived);
+            q.arrived
+        };
+        self.busy.store(true, SeqCst);
+        let run = |f: &mut Frame, require: bool| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process(f, arrived, require))).unwrap_or_else(|_| {
+                f.rgba.clear();
+                log::error!("a waiting picture couldn't be processed and was dropped [AIMG-WAITPANIC]");
+                Err("Afterimage couldn't read this picture, so it wasn't saved".into())
+            })
+        };
+        let mut result = run(&mut f, true);
+        let mut done = true;
+        if result.is_err() && !f.rgba.is_empty() {
+            // Not checked. With the model answering, that is this picture's doing and counts against it.
+            let reachable = self.lm(&c).is_ok_and(|l| l.models().is_ok());
+            let tries = {
+                let mut t = lock(&self.waiting_tries);
+                let n = t.entry(e.path.clone()).or_insert(0);
+                *n += reachable as u32;
+                *n
+            };
+            if tries < 3 {
+                *lock(&self.waiting_put_off) = Instant::now() + Duration::from_secs(if reachable { 3 } else { 30 });
+                done = false;
+            } else if !c.require_ai {
+                // The model can't do this one. As for any picture then: saved by rule alone.
+                result = run(&mut f, false);
+            }
+        }
+        if done {
+            let _ = std::fs::remove_file(&e.path);
+            lock(&self.waiting_tries).remove(&e.path);
+            if let Err(why) = &result {
+                log::warn!("waiting picture not saved: {why} [AIMG-WAITNOSAVE]");
+                self.discard(why, &f.display_key);
+            }
+            self.host.library_changed();
+        }
+        lock(&self.queue).in_hand = None;
+        self.busy.store(false, SeqCst);
+        done
+    }
+
     fn ensure(&self, l: &lm::Lm, key: &str, ctx: u32) -> Result<(), lm::LmError> {
         *lock(&self.last_lm_use) = Instant::now();
         // Held across the load so two threads can't load the same model twice.
@@ -826,7 +972,10 @@ impl Shared {
         // The state, not the moment it changed: with developer mode off there is no log.
         if c.developer { st.dev_trim(now_ms(), 7, 5000)? } else { st.dev_clear()? }
         if c.max_age_days > 0 {
-            st.activity_expire(now_ms() - c.max_age_days as i64 * 86_400_000)?;
+            let cut = now_ms() - c.max_age_days as i64 * 86_400_000;
+            st.activity_expire(cut)?;
+            // A picture never checked is kept no longer than one that was.
+            waiting::remove(&self.root, |e| e.taken_at < cut);
         }
         let ids = st.expired(now_ms(), c.max_age_days, c.max_bytes)?;
         if ids.is_empty() {
@@ -1216,7 +1365,15 @@ fn save_loop(s: Arc<Shared>) {
     loop {
         let mut q = lock(&s.queue);
         while q.frames.is_empty() && !q.stop {
-            q = s.wake.wait_timeout(q, Duration::from_secs(15)).map_or_else(|e| e.into_inner().0, |r| r.0);
+            // Nothing new to check: the turn of one that was put aside, if the model may be used now.
+            drop(q);
+            let did = s.next_waiting();
+            q = lock(&s.queue);
+            if did || !q.frames.is_empty() || q.stop {
+                continue;
+            }
+            let nap = if lock(&s.config).defer_ai { 5 } else { 15 };
+            q = s.wake.wait_timeout(q, Duration::from_secs(nap)).map_or_else(|e| e.into_inner().0, |r| r.0);
             if q.frames.is_empty() && !q.stop {
                 drop(q);
                 let idle = lock(&s.last_lm_use).elapsed().as_secs();
@@ -1233,6 +1390,16 @@ fn save_loop(s: Arc<Shared>) {
         let (arrived, mut f) = q.frames.pop_front().expect("queue is non-empty");
         q.in_hand = Some(arrived);
         drop(q);
+        if s.held() {
+            match s.put_aside(arrived, f) {
+                Ok(()) => {
+                    lock(&s.queue).in_hand = None;
+                    s.host.library_changed();
+                    continue;
+                }
+                Err(back) => f = *back,
+            }
+        }
         s.busy.store(true, SeqCst);
         let mut result = Err(String::new());
         // AIDEV-NOTE: rgba is taken by encode; only retry failures that happen before it (model errors).
@@ -1275,6 +1442,11 @@ fn index_loop(s: Arc<Shared>) {
             if let Err(e) = s.retain() {
                 log::error!("retention failed: {e} [AIMG-RETAIN]");
             }
+        }
+        if s.held() {
+            // Somebody is at the Mac and the model is theirs.
+            std::thread::sleep(Duration::from_millis(2000));
+            continue;
         }
         // New pictures first; then any whose search data an earlier model made.
         let did = describe_one(&s).and_then(|did| if did { Ok(true) } else { reembed_one(&s) }).and_then(|did| if did { Ok(true) } else { deepen_one(&s) });
@@ -1370,7 +1542,7 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
     };
     let (first, second) = c.details();
     // AIDEV-NOTE: privacy-critical. A picture waiting to be checked comes before any description, even one half written.
-    let waiting = || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty();
+    let waiting = || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty() || s.held();
     let ask = |how: lm::Detail| -> Result<(String, Vec<String>), lm::LmError> {
         let img = s.host.model_image(shot.path.clone(), how.picture_edge).map_err(|e| lm::LmError::Model(e.to_string()))?;
         let r = l.describe(&c.model, &img, &shot.moment.app_name, &shot.moment.window_title, &body, how, &waiting);
@@ -1478,7 +1650,7 @@ fn deepen_one(s: &Shared) -> Result<bool, String> {
         let now = lock(&s.config);
         now.idle_model == c.idle_model && now.describe != DescribeWhen::Never
     };
-    let stop = || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty() || !s.idle.load(SeqCst) || !still_wanted();
+    let stop = || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty() || !s.idle.load(SeqCst) || !still_wanted() || s.held();
     let answer = s.host.model_image(shot.path.clone(), how.picture_edge).map_err(|e| lm::LmError::Model(e.to_string()))
         .and_then(|img| l.describe(&c.idle_model, &img, &shot.moment.app_name, &shot.moment.window_title, &body, how, &stop));
     *lock(&s.last_lm_use) = Instant::now();
@@ -1597,11 +1769,29 @@ mod tests {
             Ok(vec![])
         }
         fn library_changed(&self) {}
+        // Stands in for the seal: nothing readable is left, and it opens again.
+        fn stash(&self, rgba: Vec<u8>, width: u32, height: u32, stride: u32, rest: Vec<u8>, path: String) -> Result<u64, HostError> {
+            let mut b = Vec::new();
+            for n in [width, height, stride, rgba.len() as u32] {
+                b.extend(n.to_le_bytes());
+            }
+            b.extend(rgba);
+            b.extend(rest);
+            let sealed: Vec<u8> = b.iter().map(|x| x ^ 0x5a).collect();
+            std::fs::write(path, &sealed).map_err(|e| HostError::Failed { reason: e.to_string() })?;
+            Ok(sealed.len() as u64)
+        }
+        fn unstash(&self, path: String) -> Result<Stashed, HostError> {
+            let b: Vec<u8> = std::fs::read(path).map_err(|e| HostError::Failed { reason: e.to_string() })?.iter().map(|x| x ^ 0x5a).collect();
+            let n = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+            let end = 16 + n(3) as usize;
+            Ok(Stashed { rgba: b[16..end].to_vec(), width: n(0), height: n(1), stride: n(2), rest: b[end..].to_vec() })
+        }
     }
 
     // Port 9 refuses connections: stands in for LM Studio being off.
     fn config(require_ai: bool) -> Config {
-        Config { lm_url: "http://127.0.0.1:9".into(), model: "m".into(), embed_model: String::new(), require_ai, describe: DescribeWhen::Never, max_age_days: 0, max_bytes: 0, unload_after_secs: 0, developer: false, detail: DescribeDetail::Brief, custom_long: false, custom_tokens: 900, custom_chars: 4000, custom_edge: 1280, reasoning: "off".into(), idle_model: String::new(), idle_reasoning: "off".into() }
+        Config { lm_url: "http://127.0.0.1:9".into(), model: "m".into(), embed_model: String::new(), require_ai, describe: DescribeWhen::Never, max_age_days: 0, max_bytes: 0, unload_after_secs: 0, developer: false, detail: DescribeDetail::Brief, custom_long: false, custom_tokens: 900, custom_chars: 4000, custom_edge: 1280, reasoning: "off".into(), idle_model: String::new(), idle_reasoning: "off".into(), defer_ai: false }
     }
     fn frame(at: i64) -> Frame {
         let l = |t: &str, y: f64| TextLine { text: t.into(), rect: Rect { x: 0.1, y, w: 0.5, h: 0.1 }, tokens: vec![], code: false };
@@ -1619,6 +1809,87 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("timed out");
+    }
+
+    /// Every file put aside, read back as it lies on disk.
+    fn waiting_bytes(d: &std::path::Path) -> Vec<u8> {
+        std::fs::read_dir(d.join(waiting::DIR)).into_iter().flatten().flatten().flat_map(|e| std::fs::read(e.path()).unwrap()).collect()
+    }
+    fn has(hay: &[u8], needle: &str) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+    }
+
+    #[test]
+    fn while_the_model_is_left_alone_pictures_wait_sealed_and_are_checked_when_idle() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        let c = Config { lm_url: fake_lm(FOUND, 200), defer_ai: true, ..config(false) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c, h.clone()).unwrap();
+        e.ingest(secretive(1000));
+        wait(|| e.status().waiting == 1);
+        // Not in the library, not written in the clear, and nothing was encoded.
+        assert_eq!((e.stats().unwrap().count, e.status().queued, lock(&h.0).len()), (0, 0, 0));
+        let on_disk = waiting_bytes(d.path());
+        assert!(!on_disk.is_empty() && !has(&on_disk, "hunter22") && !has(&on_disk, "quartz-otter-9"));
+        // Nobody at the Mac: it goes through everything a picture goes through, the model's check included.
+        e.set_idle(true);
+        wait(|| e.stats().unwrap().count == 1);
+        wait(|| e.status().waiting == 0);
+        let shot = e.list(Filter::default(), 1, 0).unwrap().remove(0);
+        assert!(shot.ai_checked);
+        let text: String = e.lines(shot.id).unwrap().into_iter().map(|l| l.text).collect();
+        assert!(!text.contains("quartz-otter-9") && !text.contains("hunter22"), "{text}");
+        e.shutdown();
+    }
+
+    #[test]
+    fn a_waiting_picture_stays_sealed_until_the_model_can_check_it() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        // LM Studio is off. Saving by rule alone is allowed, but this picture was promised the model's check.
+        let e = Engine::new(d.path().to_string_lossy().into(), Config { defer_ai: true, ..config(false) }, h.clone()).unwrap();
+        e.ingest(frame(1000));
+        wait(|| e.status().waiting == 1);
+        e.set_idle(true);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!((e.stats().unwrap().count, e.status().waiting, e.status().discarded), (0, 1, 0));
+        e.shutdown();
+    }
+
+    #[test]
+    fn forgetting_and_shutting_an_app_out_reach_the_pictures_put_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        let e = Engine::new(d.path().to_string_lossy().into(), Config { defer_ai: true, ..config(false) }, h.clone()).unwrap();
+        let of = |at: i64, app: &str| {
+            let mut f = frame(at);
+            f.moment.bundle_id = app.into();
+            f
+        };
+        for f in [of(1000, "com.a"), of(2000, "com.B"), of(3000, "com.a"), of(9000, "com.c")] {
+            e.ingest(f);
+        }
+        wait(|| e.status().waiting == 4);
+        e.forget(900, 1100).unwrap();
+        assert_eq!(e.status().waiting, 3);
+        e.drop_queued(vec!["COM.b".into()]);
+        assert_eq!(e.status().waiting, 2);
+        e.delete_matching(Filter { bundle_id: Some("com.a".into()), ..Default::default() }).unwrap();
+        assert_eq!(e.status().waiting, 1);
+        e.shutdown();
+    }
+
+    #[test]
+    fn pictures_put_aside_do_not_outlive_the_time_pictures_are_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        let e = Engine::new(d.path().to_string_lossy().into(), Config { defer_ai: true, max_age_days: 1, ..config(false) }, h.clone()).unwrap();
+        e.ingest(frame(1000));
+        e.ingest(frame(now_ms()));
+        wait(|| e.status().waiting == 2);
+        e.s.retain().unwrap();
+        assert_eq!(e.status().waiting, 1);
+        e.shutdown();
     }
 
     #[test]
