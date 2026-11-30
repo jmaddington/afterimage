@@ -2283,9 +2283,12 @@ mod tests {
         let e = Engine::new(d.path().to_string_lossy().into(), Config { defer_ai: true, max_age_days: 1, ..config(false) }, h.clone()).unwrap();
         e.ingest(frame(1000));
         e.ingest(frame(now_ms()));
-        wait(|| e.status().waiting == 2);
-        e.s.retain().unwrap();
-        assert_eq!(e.status().waiting, 1);
+        // The background loop expires things too, whenever it likes: only the end state is certain.
+        wait(|| {
+            e.s.retain().unwrap();
+            let l = waiting::list(d.path());
+            l.len() == 1 && l[0].taken_at > 1000
+        });
         e.shutdown();
     }
 
