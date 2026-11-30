@@ -15,8 +15,11 @@ writes, or by meaning. The app is SwiftUI; the engine that hides, saves and sear
   Link, LM Studio may run the model on one of your own linked machines; the app names them in Settings.
 - **It goes online for one thing only: "Check for Updates", when you click it.** That asks GitHub which release is
   the latest and sends nothing about you, your Mac or your library. It never checks by itself.
-- **Raw pixels never touch the disk.** A capture lives in memory until its secrets have been frosted. One code path
-  writes pictures, and it is only handed the frosted frame. The same goes for text: the index, window titles and
+- **Raw pixels never touch the disk unencrypted.** A capture lives in memory until its secrets have been frosted. One
+  code path writes pictures, and it is only handed the frosted frame. The one exception is a Labs option that is off
+  by default, "Use the model only while I'm away": screenshots taken while you work are then written encrypted
+  (AES-256-GCM, the key in your Keychain, this Mac only) to a waiting folder, kept out of the library and search, and
+  decrypted only in memory for the same check once you are away. The same goes for text: the index, window titles and
   page addresses are masked first, and addresses lose their query and fragment.
 - **It does not save when it is unsure.** By default a picture the model could not check is discarded, not saved.
   A browser whose windows cannot be read is left out of the picture. Signals from the browser extension can only
@@ -83,7 +86,7 @@ alone; they will not catch a password that has no label.
 Pictures are kept for 30 days and up to 20 GB by default, oldest removed first; both limits can be changed or
 turned off. A picture you mark Keep is not removed automatically and does not count toward the limit. You can
 delete pictures, or Forget the last 10 minutes, the last hour, today, or everything, which also drops captures
-still waiting in memory.
+still waiting in memory or in the encrypted waiting folder.
 
 ## Browser extension
 

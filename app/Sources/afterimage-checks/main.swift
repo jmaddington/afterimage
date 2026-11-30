@@ -21,8 +21,8 @@ let live = env["AFTERIMAGE_LIVE"] != nil
 // AFTERIMAGE_MODEL, AFTERIMAGE_DETAIL (brief, detailed, both) and AFTERIMAGE_ROUNDS shape a live run.
 let detail = AppSettings.detail(env["AFTERIMAGE_DETAIL"] ?? "brief", developer: true)
 let config = Config(lmUrl: live ? "http://127.0.0.1:1234" : "http://127.0.0.1:9", model: env["AFTERIMAGE_MODEL"] ?? "google/gemma-4-26b-a4b-qat", embedModel: live ? "text-embedding-nomic-embed-text-v1.5" : "",
-                    requireAi: live, describe: live ? .always : .never, maxAgeDays: 0, maxBytes: 0, unloadAfterSecs: 0, detail: detail, customLong: false, customTokens: 900, customChars: 4000, customEdge: 1280, reasoning: env["AFTERIMAGE_REASONING"] ?? "off", idleModel: env["AFTERIMAGE_IDLE_MODEL"] ?? "", idleReasoning: env["AFTERIMAGE_IDLE_REASONING"] ?? "off")
-let engine = try Engine(root: args[2], config: config, host: ImageHost())
+                    requireAi: live, describe: live ? .always : .never, maxAgeDays: 0, maxBytes: 0, unloadAfterSecs: 0, detail: detail, customLong: false, customTokens: 900, customChars: 4000, customEdge: 1280, reasoning: env["AFTERIMAGE_REASONING"] ?? "off", idleModel: env["AFTERIMAGE_IDLE_MODEL"] ?? "", idleReasoning: env["AFTERIMAGE_IDLE_REASONING"] ?? "off", deferAi: env["AFTERIMAGE_DEFER"] != nil)
+let engine = try Engine(root: args[2], config: config, host: ImageHost(vault: .file(URL(fileURLWithPath: args[2]).appending(path: "waiting.key"))))
 let cast: [(String, String, String, String)] = [
     ("onboarding", "Numbers", "com.apple.Numbers", "Employee record"), ("terminal", "Terminal", "com.apple.Terminal", "deploy — zsh"),
     ("notes", "Notes", "com.apple.Notes", "House stuff"), ("checkout", "Safari", "com.apple.Safari", "Checkout"), ("clean", "Pages", "com.apple.Pages", "Quarterly plan"),
@@ -39,9 +39,23 @@ for round in 0..<(Int(env["AFTERIMAGE_ROUNDS"] ?? "") ?? 4) {
                        url: c.0 == "checkout" ? "https://shop.example/checkout?session=abc" : "", userName: "dana", fullName: "Dana Whitfield", host: "Demo Mac", sessions: ["dana (console)"], runningApps: running)
         engine.ingest(frame: Frame(rgba: b.data, width: UInt32(b.width), height: UInt32(b.height), stride: UInt32(b.stride), lines: try Recognizer.lines(in: img), moment: m, displayKey: "\(round)-\(i)"))
         n += 1
+        // AFTERIMAGE_DEFER: somebody is at the Mac, so each picture is sealed and set aside; none reaches the library.
+        if config.deferAi {
+            while engine.status().waiting < n { Thread.sleep(forTimeInterval: 0.1) }
+            continue
+        }
         while try engine.stats().count < n && engine.status().discarded == 0 { Thread.sleep(forTimeInterval: 0.1) }
         if engine.status().discarded > 0 { print("discarded: \(engine.status().discardReason)"); exit(1) }
     }
+}
+if config.deferAi {
+    let saved = try engine.stats().count
+    print("set aside \(engine.status().waiting) pictures; \(saved) in the library; now nobody is at the Mac")
+    if saved != 0 { print("a picture reached the library while the model was being left alone"); exit(1) }
+    engine.setIdle(idle: true)
+    while try engine.stats().count < n && engine.status().discarded == 0 { Thread.sleep(forTimeInterval: 0.2) }
+    if engine.status().discarded > 0 { print("discarded: \(engine.status().discardReason)"); exit(1) }
+    print("checked and saved \(try engine.stats().count); \(engine.status().waiting) still waiting")
 }
 if live { while try engine.stats().pending > 0 { Thread.sleep(forTimeInterval: 0.5) } }
 // AFTERIMAGE_IDLE_MODEL: then pretend nobody is at the Mac and let the second pass go over every picture.

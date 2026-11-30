@@ -93,6 +93,45 @@ func saveAndReread(_ name: String, config: Config = rulesOnly()) async throws ->
         for f in [p, t] { #expect((try FileManager.default.attributesOfItem(atPath: f)[.posixPermissions] as? Int) == 0o600) }
         #expect(throws: (any Error).self) { try ImageHost().encode(rgba: Data(), width: 10, height: 10, stride: 40, path: p, thumbPath: t) }
     }
+    @Test func aPictureSetAsideIsSealedAndOpensOnlyWithItsKey() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "afterimage-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let img = try #require(Pixels.load(fixtures.appending(path: "onboarding.png").path))
+        let b = try #require(Pixels.bitmap(img))
+        let rest = Data(#"{"lines":[{"text":"password: hunter22"}]}"#.utf8)
+        let host = ImageHost(vault: .file(dir.appending(path: "waiting.key")))
+        let p = dir.appending(path: "1-0-0.aimg").path
+        let size = try host.stash(rgba: b.data, width: UInt32(b.width), height: UInt32(b.height), stride: UInt32(b.stride), rest: rest, path: p)
+        let onDisk = try Data(contentsOf: URL(fileURLWithPath: p))
+        #expect(UInt64(onDisk.count) == size && onDisk.starts(with: Data("AIMG1".utf8)))
+        #expect((try FileManager.default.attributesOfItem(atPath: p)[.posixPermissions] as? Int) == 0o600)
+        #expect(!FileManager.default.fileExists(atPath: p + ".part"))
+        // Neither the words nor anything a picture file starts with can be found in it.
+        for clear in [rest, Data("hunter22".utf8), Data("ftyp".utf8)] { #expect(onDisk.range(of: clear) == nil) }
+        // The same key, read again from its file, opens it: as after a restart.
+        let back = try ImageHost(vault: .file(dir.appending(path: "waiting.key"))).unstash(path: p)
+        #expect(back.rest == rest && back.width == UInt32(b.width) && back.height == UInt32(b.height))
+        let again = try #require(Pixels.image(Bitmap(data: back.rgba, width: Int(back.width), height: Int(back.height), stride: Int(back.stride))))
+        #expect(try Recognizer.lines(in: again).map(\.text).joined(separator: " ").contains("Dana"))
+        // Another key, or one byte changed, and it stays shut.
+        #expect(throws: (any Error).self) { try ImageHost().unstash(path: p) }
+        var bent = onDisk
+        bent[bent.count / 2] ^= 1
+        try bent.write(to: URL(fileURLWithPath: p))
+        #expect(throws: (any Error).self) { try host.unstash(path: p) }
+    }
+    @Test func theKeyFileIsPrivate() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "afterimage-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let k = dir.appending(path: "waiting.key")
+        let sealed = try Vault.file(k).seal(Data("x".utf8))
+        #expect((try FileManager.default.attributesOfItem(atPath: k.path)[.posixPermissions] as? Int) == 0o600)
+        #expect(try Vault.file(k).open(sealed) == Data("x".utf8))
+        // Sealed twice, it never looks the same.
+        #expect(try Vault.file(k).seal(Data("x".utf8)) != sealed)
+    }
     @Test func thumbprintNoticesTypingButNotNothing() throws {
         func img(_ s: String) -> CGImage {
             let c = CGContext(data: nil, width: 1600, height: 1000, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!

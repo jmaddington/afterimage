@@ -7,7 +7,7 @@ use regex::Regex;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, uniffi::Enum)]
 pub enum SecretKind {
     Password,
     Ssn,
@@ -60,14 +60,14 @@ impl Rect {
 }
 
 /// One whitespace-delimited token of a line. Offsets are Unicode scalar counts within the line text.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, uniffi::Record)]
 pub struct Token {
     pub start: u32,
     pub len: u32,
     pub rect: Rect,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, uniffi::Record)]
 pub struct TextLine {
     pub text: String,
     pub rect: Rect,
