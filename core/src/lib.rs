@@ -162,6 +162,9 @@ pub struct Config {
     /// Leave the model alone until nobody is at the Mac. Pictures taken meanwhile wait sealed on disk (`waiting`).
     #[uniffi(default = false)]
     pub defer_ai: bool,
+    /// The most that may wait sealed on disk, in bytes. Past it the oldest go. 0: the built-in amount.
+    #[uniffi(default = 0)]
+    pub waiting_max_bytes: u64,
 }
 
 /// How much a description says.
@@ -880,7 +883,11 @@ impl Shared {
             return Ok(());
         }
         // Too much waiting: the oldest go, as they would from a full queue.
-        for gone in waiting::over(&waiting::list(&self.root), waiting::CAP_BYTES) {
+        let cap = match lock(&self.config).waiting_max_bytes {
+            0 => waiting::CAP_BYTES,
+            n => n,
+        };
+        for gone in waiting::over(&waiting::list(&self.root), cap) {
             if std::fs::remove_file(&gone).is_ok() {
                 self.discarded.fetch_add(1, SeqCst);
                 *lock(&self.reason) = "Too many pictures were waiting for the model".into();
@@ -896,75 +903,105 @@ impl Shared {
         if self.held() || Instant::now() < *lock(&self.waiting_put_off) {
             return false;
         }
-        let Some(e) = waiting::list(&self.root).into_iter().find(|e| lock(&self.waiting_tries).get(&e.path).is_none_or(|n| *n < 6)) else { return false };
-        let opened = self.host.unstash(e.path.to_string_lossy().into_owned()).map_err(|x| x.to_string()).and_then(|st| {
-            // Never the parser's own words: they can quote what it was reading.
-            let rest: waiting::Rest = serde_json::from_slice(&st.rest).map_err(|_| "its contents couldn't be read".to_owned())?;
-            Ok(Frame { rgba: st.rgba, width: st.width, height: st.height, stride: st.stride, lines: rest.lines, moment: rest.moment, display_key: rest.display_key, covers: rest.covers, context: rest.context })
-        });
-        let mut f = match opened {
-            Ok(f) => f,
-            Err(why) => {
-                // The key may only be out of reach for now. Left where it is and passed over for this run after a few
-                // tries; expiry removes it in the end.
-                *lock(&self.waiting_tries).entry(e.path.clone()).or_insert(0) += 2;
-                log::error!("a waiting picture couldn't be opened: {why} [AIMG-WAITOPEN]");
-                return true;
-            }
-        };
         let c = lock(&self.config).clone();
-        let arrived = {
-            let mut q = lock(&self.queue);
-            q.arrived += 1;
-            q.in_hand = Some(q.arrived);
-            q.arrived
-        };
-        self.busy.store(true, SeqCst);
-        let run = |f: &mut Frame, require: bool| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process(f, arrived, require))).unwrap_or_else(|_| {
-                f.rgba.clear();
-                log::error!("a waiting picture couldn't be processed and was dropped [AIMG-WAITPANIC]");
-                Err("Afterimage couldn't read this picture, so it wasn't saved".into())
-            })
-        };
-        let mut result = run(&mut f, true);
-        let mut done = true;
-        if result.is_err() && !f.rgba.is_empty() {
-            // Not checked. Only with the model there, loaded and answering is that this picture's doing and counted
-            // against it. LM Studio up without the model is no different from LM Studio off: everything stays sealed.
-            let reachable = self.lm(&c).is_ok_and(|l| self.ensure(&l, &c.model, c.context()).is_ok());
-            let tries = {
-                let mut t = lock(&self.waiting_tries);
-                let n = t.entry(e.path.clone()).or_insert(0);
-                *n += reachable as u32;
-                *n
-            };
-            if tries < 3 {
-                *lock(&self.waiting_put_off) = Instant::now() + Duration::from_secs(if reachable { 3 } else { 30 });
-                done = false;
-            } else if !c.require_ai {
-                // The model can't do this one. As for any picture then: saved by rule alone.
-                result = run(&mut f, false);
-            }
+        // As many at a time as the model answers at once.
+        let most = self.slots_of(&c.model).max(1) as usize;
+        let entries: Vec<waiting::Entry> = waiting::list(&self.root).into_iter().filter(|e| lock(&self.waiting_tries).get(&e.path).is_none_or(|n| *n < 6)).take(most).collect();
+        if entries.is_empty() {
+            return false;
         }
-        if done {
-            lock(&self.waiting_tries).remove(&e.path);
-            if let Err(x) = std::fs::remove_file(&e.path) {
-                if x.kind() != std::io::ErrorKind::NotFound {
-                    // Dealt with but still there: passed over for this run, or it would be saved again and again.
-                    log::error!("a waiting picture was saved but its file couldn't be removed: {x} [AIMG-WAITKEEP]");
-                    lock(&self.waiting_tries).insert(e.path.clone(), u32::MAX / 2);
+        let mut opened: Vec<(waiting::Entry, Frame)> = Vec::new();
+        let mut any = false;
+        for e in entries {
+            let frame = self.host.unstash(e.path.to_string_lossy().into_owned()).map_err(|x| x.to_string()).and_then(|st| {
+                // Never the parser's own words: they can quote what it was reading.
+                let rest: waiting::Rest = serde_json::from_slice(&st.rest).map_err(|_| "its contents couldn't be read".to_owned())?;
+                Ok(Frame { rgba: st.rgba, width: st.width, height: st.height, stride: st.stride, lines: rest.lines, moment: rest.moment, display_key: rest.display_key, covers: rest.covers, context: rest.context })
+            });
+            match frame {
+                Ok(f) => opened.push((e, f)),
+                Err(why) => {
+                    // The key may only be out of reach for now. Left where it is and passed over for this run after a few
+                    // tries; expiry removes it in the end.
+                    *lock(&self.waiting_tries).entry(e.path.clone()).or_insert(0) += 2;
+                    log::error!("a waiting picture couldn't be opened: {why} [AIMG-WAITOPEN]");
+                    any = true;
                 }
             }
-            if let Err(why) = &result {
-                log::warn!("waiting picture not saved: {why} [AIMG-WAITNOSAVE]");
-                self.discard(why, &f.display_key);
-            }
-            self.host.library_changed();
         }
-        lock(&self.queue).in_hand = None;
+        if opened.is_empty() {
+            return any;
+        }
+        self.busy.store(true, SeqCst);
+        // AIDEV-NOTE: privacy-critical. Only the model's reading is done side by side. Hiding and saving follow one
+        // AIDEV-NOTE: picture at a time, oldest first, so what one gives away is still hidden in the next (`recent_secrets`).
+        let pres: Vec<Pre> = std::thread::scope(|sc| {
+            let asked: Vec<_> = opened
+                .iter()
+                .map(|(_, f)| sc.spawn(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.precheck(f)))))
+                .collect();
+            let failed = || Pre { found: Vec::new(), checked: Err("the check couldn't be made".into()), tape: lm::Tape::default() };
+            asked.into_iter().map(|t| t.join().ok().and_then(|r| r.ok()).unwrap_or_else(failed)).collect()
+        });
+        for ((e, mut f), pre) in opened.into_iter().zip(pres) {
+            let arrived = {
+                let mut q = lock(&self.queue);
+                q.arrived += 1;
+                q.in_hand = Some(q.arrived);
+                q.arrived
+            };
+            let run = |f: &mut Frame, require: bool| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.process_with(f, arrived, require, Some(&pre)))).unwrap_or_else(|_| {
+                    f.rgba.clear();
+                    log::error!("a waiting picture couldn't be processed and was dropped [AIMG-WAITPANIC]");
+                    Err("Afterimage couldn't read this picture, so it wasn't saved".into())
+                })
+            };
+            let mut result = run(&mut f, true);
+            let mut done = true;
+            if result.is_err() && !f.rgba.is_empty() {
+                // Not checked. Only with the model there, loaded and answering is that this picture's doing and counted
+                // against it. LM Studio up without the model is no different from LM Studio off: everything stays sealed.
+                let reachable = self.lm(&c).is_ok_and(|l| self.ensure(&l, &c.model, c.context()).is_ok());
+                let tries = {
+                    let mut t = lock(&self.waiting_tries);
+                    let n = t.entry(e.path.clone()).or_insert(0);
+                    *n += reachable as u32;
+                    *n
+                };
+                if tries < 3 {
+                    *lock(&self.waiting_put_off) = Instant::now() + Duration::from_secs(if reachable { 3 } else { 30 });
+                    done = false;
+                } else if !c.require_ai {
+                    // The model can't do this one. As for any picture then: saved by rule alone, with whatever the
+                    // model did find. It isn't asked again.
+                    result = run(&mut f, false);
+                }
+            }
+            if done {
+                lock(&self.waiting_tries).remove(&e.path);
+                if let Err(x) = std::fs::remove_file(&e.path) {
+                    if x.kind() != std::io::ErrorKind::NotFound {
+                        // Dealt with but still there: passed over for this run, or it would be saved again and again.
+                        log::error!("a waiting picture was saved but its file couldn't be removed: {x} [AIMG-WAITKEEP]");
+                        lock(&self.waiting_tries).insert(e.path.clone(), u32::MAX / 2);
+                    }
+                }
+                if let Err(why) = &result {
+                    log::warn!("waiting picture not saved: {why} [AIMG-WAITNOSAVE]");
+                    self.discard(why, &f.display_key);
+                }
+                self.host.library_changed();
+                any = true;
+            }
+            lock(&self.queue).in_hand = None;
+            if !done {
+                // The rest were asked in the same moment and fared the same: they stay sealed for the next try.
+                break;
+            }
+        }
         self.busy.store(false, SeqCst);
-        done
+        any
     }
 
     fn ensure(&self, l: &lm::Lm, key: &str, ctx: u32) -> Result<(), lm::LmError> {
@@ -1171,8 +1208,23 @@ impl Shared {
 
     /// Redact and save one frame. Err(reason) means nothing was written.
     fn process(&self, f: &mut Frame, arrived: u64, require_ai: bool) -> Result<(), String> {
+        self.process_with(f, arrived, require_ai, None)
+    }
+
+    /// The model's check of a frame and nothing else: no hiding, no saving. For frames checked side by side.
+    // AIDEV-NOTE: privacy-critical. Sends exactly what `process` would send (own lines, rule finds masked).
+    fn precheck(&self, f: &Frame) -> Pre {
+        let c = lock(&self.config).clone();
+        let Laid { all, own, hits, .. } = lay_out(f);
+        let known: Vec<Hit> = hits.iter().filter(|h| h.line < own).cloned().collect();
+        let (mut found, mut tape) = (Vec::new(), lm::Tape::default());
+        let checked = self.ai_hits(&c, &mut tape, &all[..own], &known, &mut found).map_err(|e| e.to_string());
+        Pre { found, checked, tape }
+    }
+
+    fn process_with(&self, f: &mut Frame, arrived: u64, require_ai: bool, pre: Option<&Pre>) -> Result<(), String> {
         let mut tape = lm::Tape::default();
-        let r = self.process_taped(f, arrived, require_ai, &mut tape);
+        let r = self.process_taped(f, arrived, require_ai, &mut tape, pre);
         let calls = take(&tape);
         match &r {
             Ok(Some((id, hits, checked, all))) => self.note(devlog::checks(calls, all, checked.then_some(hits.as_slice()), Some(*id))),
@@ -1182,36 +1234,24 @@ impl Shared {
         r.map(|_| ())
     }
 
-    fn process_taped(&self, f: &mut Frame, arrived: u64, require_ai: bool, tape: &mut lm::Tape) -> Result<Option<(i64, Vec<Hit>, bool, Vec<TextLine>)>, String> {
+    fn process_taped(&self, f: &mut Frame, arrived: u64, require_ai: bool, tape: &mut lm::Tape, pre: Option<&Pre>) -> Result<Option<(i64, Vec<Hit>, bool, Vec<TextLine>)>, String> {
         let c = lock(&self.config).clone();
-        // The window's title and address are checked like any other text on screen. They have no place in the
-        // picture, so they sit outside it.
-        let shown = f.lines.len();
-        let nowhere = Rect { x: -10.0, y: -10.0, w: 0.0, h: 0.0 };
-        let mut all = f.lines.clone();
-        for t in [f.moment.window_title.clone(), detect::scrub_url(&f.moment.url)] {
-            all.push(TextLine { text: t, rect: nowhere, tokens: vec![], code: false });
-        }
-        // This picture's own text ends here. What follows is only what else was on screen: it helps decide what
-        // to hide here and goes no further.
-        // AIDEV-NOTE: privacy-critical. Nothing at or past `own` may reach the model, the index, the log or the disk.
-        let own = all.len();
+        let Laid { all, shown, own, mut hits } = lay_out(f);
         // Taken while windows are photographed on their own: a window, or the whole screen saved alongside them
         // (which arrives with the text of every display as its context).
         let windowed = !f.moment.window_key.is_empty() || !f.context.is_empty();
-        // Cloned, not taken: a second try must know what the first did. Moved far aside but otherwise as it lay,
-        // so rules that read layout work on it and it can't be mistaken for part of this picture.
-        all.extend(f.context.iter().cloned().map(|mut l| {
-            l.rect.x += 100.0;
-            l
-        }));
-        let all = all;
-        let mut hits = detect::scan(&all);
-        hits.extend(covered(&f.lines, &f.covers));
         // What it found before any failure counts either way.
         let mut found = Vec::new();
         let known: Vec<Hit> = hits.iter().filter(|h| h.line < own).cloned().collect();
-        let checked = self.ai_hits(&c, tape, &all[..own], &known, &mut found);
+        let checked = match pre {
+            // Asked already, alongside others: the answer is used as it came.
+            Some(p) => {
+                *tape = p.tape.clone();
+                found = p.found.clone();
+                p.checked.clone()
+            }
+            None => self.ai_hits(&c, tape, &all[..own], &known, &mut found).map_err(|e| e.to_string()),
+        };
         hits.extend(found);
         if windowed {
             // Whole-display capture hides a secret everywhere once found anywhere. Windows are seen one at a time,
@@ -1230,7 +1270,7 @@ impl Shared {
         remember(&mut lock(&self.recent_secrets), &secret_values(&all, &hits));
         let ai_checked = match checked {
             Ok(()) => true,
-            Err(e) if require_ai => return Err(e.to_string()),
+            Err(e) if require_ai => return Err(e),
             Err(_) => false,
         };
         detect::extend_wrapped(&all, &mut hits);
@@ -1325,6 +1365,49 @@ impl Shared {
             }
         }
     }
+}
+
+/// A frame's text as the checks see it: its own lines, its title and address, then what else was on screen.
+struct Laid {
+    all: Vec<TextLine>,
+    /// How many of `all` are lines in the picture.
+    shown: usize,
+    /// How many of `all` are this picture's own; the rest is only what else was on screen.
+    own: usize,
+    /// What the rules found.
+    hits: Vec<Hit>,
+}
+
+fn lay_out(f: &Frame) -> Laid {
+        // The window's title and address are checked like any other text on screen. They have no place in the
+        // picture, so they sit outside it.
+        let shown = f.lines.len();
+        let nowhere = Rect { x: -10.0, y: -10.0, w: 0.0, h: 0.0 };
+        let mut all = f.lines.clone();
+        for t in [f.moment.window_title.clone(), detect::scrub_url(&f.moment.url)] {
+            all.push(TextLine { text: t, rect: nowhere, tokens: vec![], code: false });
+        }
+        // This picture's own text ends here. What follows is only what else was on screen: it helps decide what
+        // to hide here and goes no further.
+        // AIDEV-NOTE: privacy-critical. Nothing at or past `own` may reach the model, the index, the log or the disk.
+        let own = all.len();
+        // Cloned, not taken: a second try must know what the first did. Moved far aside but otherwise as it lay,
+        // so rules that read layout work on it and it can't be mistaken for part of this picture.
+        all.extend(f.context.iter().cloned().map(|mut l| {
+            l.rect.x += 100.0;
+            l
+        }));
+        let all = all;
+        let mut hits = detect::scan(&all);
+        hits.extend(covered(&f.lines, &f.covers));
+        Laid { all, shown, own, hits }
+}
+
+/// The model's check of a frame, made ahead of time.
+struct Pre {
+    found: Vec<Hit>,
+    checked: Result<(), String>,
+    tape: lm::Tape,
 }
 
 const HINT: &str = "empty-field";
@@ -1911,7 +1994,7 @@ mod tests {
 
     // Port 9 refuses connections: stands in for LM Studio being off.
     fn config(require_ai: bool) -> Config {
-        Config { lm_url: "http://127.0.0.1:9".into(), model: "m".into(), embed_model: String::new(), require_ai, describe: DescribeWhen::Never, max_age_days: 0, max_bytes: 0, unload_after_secs: 0, developer: false, detail: DescribeDetail::Brief, custom_long: false, custom_tokens: 900, custom_chars: 4000, custom_edge: 1280, reasoning: "off".into(), idle_model: String::new(), idle_reasoning: "off".into(), defer_ai: false }
+        Config { lm_url: "http://127.0.0.1:9".into(), model: "m".into(), embed_model: String::new(), require_ai, describe: DescribeWhen::Never, max_age_days: 0, max_bytes: 0, unload_after_secs: 0, developer: false, detail: DescribeDetail::Brief, custom_long: false, custom_tokens: 900, custom_chars: 4000, custom_edge: 1280, reasoning: "off".into(), idle_model: String::new(), idle_reasoning: "off".into(), defer_ai: false, waiting_max_bytes: 0 }
     }
     fn frame(at: i64) -> Frame {
         let l = |t: &str, y: f64| TextLine { text: t.into(), rect: Rect { x: 0.1, y, w: 0.5, h: 0.1 }, tokens: vec![], code: false };
@@ -1959,6 +2042,55 @@ mod tests {
         assert!(shot.ai_checked);
         let text: String = e.lines(shot.id).unwrap().into_iter().map(|l| l.text).collect();
         assert!(!text.contains("quartz-otter-9") && !text.contains("hunter22"), "{text}");
+        e.shutdown();
+    }
+
+    #[test]
+    fn waiting_pictures_are_read_side_by_side_and_saved_in_order() {
+        const FOUND_HERE: &str = FOUND;
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        let c = Config { lm_url: fake_lm_slots(FOUND_HERE, 200, usize::MAX, 4, peak.clone()), defer_ai: true, ..config(true) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c, h.clone()).unwrap();
+        for i in 0..9 {
+            let mut f = secretive(1000 + i);
+            f.display_key = format!("d{i}");
+            f.lines[2].text = format!("plain words number {i}");
+            e.ingest(f);
+        }
+        wait(|| e.status().waiting == 9);
+        e.set_idle(true);
+        wait(|| e.stats().unwrap().count == 9);
+        wait(|| e.status().waiting == 0);
+        let most = peak.load(SeqCst);
+        assert!((2..=4).contains(&most), "{most}");
+        let shots = e.list(Filter::default(), 20, 0).unwrap();
+        assert!(shots.iter().all(|s| s.ai_checked));
+        // Saved oldest first, each once, and what the model found is hidden in every one.
+        let mut ids: Vec<(i64, i64)> = shots.iter().map(|s| (s.id, s.moment.taken_at)).collect();
+        ids.sort();
+        assert_eq!(ids.iter().map(|x| x.1).collect::<Vec<_>>(), (1000..1009).collect::<Vec<_>>());
+        for s in &shots {
+            let text: String = e.lines(s.id).unwrap().into_iter().map(|l| l.text).collect();
+            assert!(!text.contains("quartz-otter-9") && !text.contains("hunter22"), "{text}");
+        }
+        assert_eq!(e.status().discarded, 0);
+        e.shutdown();
+    }
+
+    #[test]
+    fn the_room_for_waiting_pictures_can_be_set() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        // Each sealed test frame is a little over 40 KB: room for two, not three.
+        let e = Engine::new(d.path().to_string_lossy().into(), Config { defer_ai: true, waiting_max_bytes: 100_000, ..config(false) }, h.clone()).unwrap();
+        for i in 0..3 {
+            e.ingest(frame(1000 + i));
+        }
+        wait(|| e.status().discarded == 1);
+        assert_eq!(e.status().waiting, 2);
+        assert_eq!(waiting::list(d.path()).iter().map(|x| x.taken_at).collect::<Vec<_>>(), [1001, 1002]);
         e.shutdown();
     }
 
