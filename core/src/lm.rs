@@ -695,6 +695,91 @@ mod tests {
         assert_eq!(super::fitting(&[], Some(8192)), Vec::<String>::new());
     }
 
+    /// Live: what the model calls a secret in ordinary talk about keys, and in a list of paths. Run by hand:
+    /// `AFTERIMAGE_PROBE=<model> cargo test -p afterimage-core probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_what_the_model_calls_a_secret() {
+        let model = std::env::var("AFTERIMAGE_PROBE").unwrap();
+        let l = super::Lm::new("http://127.0.0.1:1234").unwrap();
+        for (name, text) in [("talk", TALK), ("paths", PATHS), ("chat", CHAT)] {
+            let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let numbered: Vec<(usize, &str)> = lines.iter().copied().enumerate().collect();
+            for round in 0..2 {
+                match l.find_secrets(&model, &numbered) {
+                    Ok(f) => println!("{name} #{round}: {} findings {:?}", f.len(), f.iter().map(|(i, v, k)| format!("{i}:{v}:{}", k.as_str())).collect::<Vec<_>>()),
+                    Err(e) => println!("{name} #{round}: error {e}"),
+                }
+            }
+        }
+    }
+    /// What the rules alone make of the same text.
+    #[test]
+    #[ignore]
+    fn probe_what_the_rules_call_a_secret() {
+        for (name, text) in [("talk", TALK), ("paths", PATHS), ("chat", CHAT)] {
+            let lines: Vec<crate::detect::TextLine> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|t| crate::detect::TextLine { text: t.into(), rect: crate::detect::Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.1 }, tokens: vec![], code: false }).collect();
+            for h in crate::detect::scan(&lines) {
+                println!("{name}: line {} [{}] {:?} ({})", h.line, &lines[h.line].text[h.range.clone()], h.kind, h.why);
+            }
+        }
+    }
+    const TALK: &str = "Notion isn't part of Linear so these new keys don't cover it. Every scheduled job writes to Notion through the claude.ai Notion connector signed in as you. Each job therefore has
+        whatever Notion access you have, and the only thing narrowing it is that job's own list of allowed tools.
+        What each job's tool list allows:
+        - pipeline-review and kenneth-review: create pages, update pages, comment, fetch and search. pipeline-review can also run database queries.
+        - ops-morning-triage and helpdesk-eod-review: create pages, update pages, fetch, search and database queries.
+        - None of them can delete, move or share pages.
+        Where that leaves gaps:
+        - \"Update page\" isn't limited to the job's own pages. A job that goes wrong, or reads content designed to manipulate it, could edit any page you can edit, not just its own report.
+        The README accepts this as an accepted risk for internal-only writes.
+        - It depends on your interactive login staying valid. The connector requires an interactive sign-in, so a lapsed login breaks the Notion writes of every job at once.
+        The tighter option, if you want Notion handled like the Linear keys: create a Notion internal integration for each job, or one shared integration for all of them. An internal
+        integration can only see the pages you explicitly share with it. For example, the pipeline-review integration would get only the Sales section of your Notion Library, and the triage
+        and review integrations only Ops Reports. Its token goes in a per-job config file, alongside the new Linear keys. The cost is that the jobs would call Notion's API through a small script
+        using that token, instead of the claude.ai connector so their skills and settings would need their tool names changed.
+        Want me to write that up as a plan with the integrations, the page each one gets, and the changes needed, or leave Notion as it is for now?
+        Crunched for 37s - done 5:28 PM
+        Okay, we're going to have a small problem here, and that is that I need to switch accounts by necessity on this machine. We need to have a way that we can write to Notion or to Linear
+        using something other than the Claude AI-based connector. If we can implement the same connector in an MCP JSON file with its own OAuth, that works just as well, and I feel like I
+        was doing that at one point.
+        Ran 2 shell commands
+        You were doing it, and both are still set up that way. They just aren't the claude.ai connectors.
+        Notion: the Notion plugin you have installed is a plain MCP entry pointing at https://mcp.notion.com/mcp. Claude Code signs in to it with its own OAuth, not
+        your claude.ai account. In this session its tools are the mcp__plugin_Notion_notion__* ones. The mcp__claude_ai_Notion__* tools are the account-tied connector.
+        Linear: the linear entry in the workspace .mcp.json (https://mcp.linear.app/mcp) also uses Claude Code's own OAuth, and all the mcp__linear__* tools I used today come from
+        it. The scheduled jobs don't use OAuth for Linear at all: they use static keys from .secrets/xero-watch-sales-watch.env soon to be the new scoped keys. None of that is tied to a
+        claude.ai account.
+        Create an .env file for me where I can put in the keys so that you can put them into the files properly (without needing to read them, or for me to paste them into the chat, or for me
+        to paste them into each file on its own).
+        Checking .secrets is gitignored and listing MCP servers each job allows
+        $ cd ~/jmworkspace && git check-ignore -v .secrets/x; ls -ld .secrets; ls .secrets | head; for j in ops-morning-triage helpdesk-eod-review";
+    const PATHS: &str = "Scanning...
+        Total items: 5,485,033 size: 5.0 TiB
+        /Users/dana/Dev/edit-mind/.data-calls/.thumbnails
+        /Users/dana/Library/Application Support/MobileSync/Backup/00008110-001A2D3E4F5A801E/Manifest
+        ...ilStorage/V10/2B7C9A40-1E5F-4D3A-9C61-0F8E7D6B5A49/Messages.mbox/A1DB9D78-042F-42D5-8A14-885FD3DB4B9F/Data/8/9/6/Attachments
+        ..78-042F-42D5-8A14-885FD3DB4B9F/Data/4/5/Attachments/54669
+        .042F-42D5-8A14-885FD3DB4B9F/Data/8/8/6/Attachments/688689
+        /Users/dana/Library/Containers/com.apple.mail/Data/Library/Mail Downloads/7C1E2F3A-9B8D-4C6E-A5F4-3D2C1B0A9E8F
+        /Users/dana/Library/Preferences
+        Warning: error scanning /Users/dana/Dev/AMS/logs-dev/sysstat.dpkg-new
+        some directory sizes may not be correct.
+        Press q to abort";
+    const CHAT: &str = "2026-10-31 Harbor Dev & Devops
+        So the server is complete and correct - no change needed. Confirmed, not assumed.
+        On jr's three checks:
+        1. base-url exact https://ntfy.example.co confirmed above.
+        2. upstream POST succeeding - egress to ntfy.sh confirmed working (/v1/health 200), zero errors in logs. At log-level: error a successful forward doesn't log, so I can't positively show the POST without bumping log-level to
+        debug (needs a restart - your call). Egress-OK + no-errors is strong evidence it's forwarding.
+        3. app subscription URL must be exactly https://ntfy.example.co (no trailing slash, not http://, right host) - the wake is keyed on base-url+topic, so a mismatch = no push. That's the likely culprit.
+        Michael - iPhone or Android? The answer is the same either way; on-device steps differ. Quickest test: confirm the app's server URL is exact, enable Background App Refresh (iOS) / Instant Delivery (Android), re-add the
+        subscription, send once more - I'll watch the send log, you watch the phone.
+        push came through this time, however, it had to be marked as high priority - looks like anything less than default priority does not always create a push or notification on my phone with all settings triple checked.
+        Good news first: CVE alerts already go out at HIGH priority (vulns PUSH_PRIORITY = 4, on dev), so your CVE rules will push through. The default for other pushes is 3.
+        Checked the docs, and this is a device/priority behavior, not a server issue - the server is fine as-is.
+        Net: nothing to change on the ntfy server for this.";
+
     #[test]
     fn a_streamed_answer_is_joined_and_given_up_when_asked() {
         let sse = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n: keep-alive\ndata: {\"choices\":[{\"delta\":{\"content\":\"{\\\"description\\\":\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\\\"otters\\\"}\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ignored\"}}]}\n";

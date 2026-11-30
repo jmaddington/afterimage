@@ -1595,7 +1595,9 @@ fn remember(r: &mut Recent, values: &[String]) {
         hits.iter().any(|h| h.range.start == 0 && h.range.end >= v.len())
     };
     let (mut plain, mut shaped) = (0, 0);
-    for v in values {
+    // AIDEV-NOTE: an ordinary word is never remembered. Hidden once (rightly or by a wrong guess of the model's), a
+    // AIDEV-NOTE: product name was then hidden in every window for as long as the app ran. In its own picture it still is.
+    for v in values.iter().filter(|v| !detect::plain_word(v)) {
         let (list, added) = if whole(v) { (&mut r.shaped, &mut shaped) } else { (&mut r.plain, &mut plain) };
         if let Some(i) = list.iter().position(|x| x == v) {
             list.remove(i);
@@ -2614,6 +2616,17 @@ mod tests {
         let s = e.list(Filter::default(), 10, 0).unwrap().remove(0);
         assert!(!format!("{:?}", e.lines(s.id).unwrap()).contains("Tr0ub4dor9x"));
         e.shutdown();
+    }
+
+    #[test]
+    fn an_ordinary_word_hidden_once_is_not_hidden_in_every_picture_after() {
+        let mut r = Recent::default();
+        remember(&mut r, &["Notion".into(), "integration".into(), "hunter22".into(), "correct horse battery staple".into(), "Tr0ub4dor&3".into(), "sunshine!".into()]);
+        let kept: Vec<&String> = r.iter().collect();
+        assert!(!kept.iter().any(|v| *v == "Notion" || *v == "integration"), "{kept:?}");
+        for v in ["hunter22", "correct horse battery staple", "Tr0ub4dor&3", "sunshine!"] {
+            assert!(kept.iter().any(|k| *k == v), "{v} in {kept:?}");
+        }
     }
 
     #[test]
