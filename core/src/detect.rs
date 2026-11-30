@@ -114,7 +114,7 @@ re!(NEXT_PAIR, r"&[A-Za-z0-9_.\-\[\]%]+=");
 re!(NOT_A_VALUE_WHOLE, r"(?i)^(?:forgot|forgotten|reset|show|hide|sign\s*in|log\s*in|sign\s*up|continue|submit|cancel|save|remember|required|optional|must|characters?|enter|confirm|change|manager|generate|copy|username|email|user\s*name)\W*$");
 re!(CODE_SHAPED, r"^[A-Z0-9]{4,}(?:-[A-Z0-9]{2,})+$|^[A-Z0-9]{8,}$");
 re!(PATH_TOKEN, r"^[A-Za-z0-9_\-]{20,}$");
-re!(SECRET_NEAR, r"(?i)pass|\bpin\b|code|secret|recovery|\bkey|token|ssn|social|combination");
+re!(SECRET_NEAR, r"(?i)pass|\bpin\b|code|secret|recovery|\bkey|key\b|api_?key|token|ssn|social|combination|auth|bearer|credential");
 // "Secret key   8f14e4..." laid out in columns, with nothing but space between.
 re!(LABELLED, r"(?i)\b(?:api[\s_-]?key|secret(?:[\s_-]?key)?|client[\s_-]?secret|access[\s_-]?(?:key|token)|private[\s_-]?key|auth[\s_-]?token|token|password|passcode)\b\s{1,6}([A-Za-z0-9_\-+/=.~]{16,})");
 re!(PLACEHOLDER, r"(?i)^<[^>]*>$|^your(?:[_\-](?:api|secret|token|key|password|here|access|client|id|value|own))+$|^\$\{[^}]*\}$|^\{\{[^}]*\}\}$|^(?-i:\$[A-Z_][A-Z0-9_]*)$|^\$\([^)]*\)?$|^%\([A-Za-z_]+\)s$|^changeme$|^placeholder$|^x{3,}$|^\.{3,}$");
@@ -264,8 +264,12 @@ pub fn keep_despite_model(value: &str, kind: SecretKind, near: &str) -> bool {
     }
     let v = value.trim();
     // A UUID with nothing beside it that says key or token is the name of a folder, a message, a request.
-    if UUID.is_match(v) && matches!(kind, SecretKind::Key | SecretKind::Other) {
-        return true;
+    // AIDEV-NOTE: privacy-critical. Called a key by the model, it is kept only where it plainly names a folder: in a path.
+    if UUID.is_match(v) {
+        let in_path = near.match_indices(v).any(|(i, m)| near[..i].ends_with('/') || near[i + m.len()..].starts_with('/'));
+        if kind == SecretKind::Other || kind == SecretKind::Key && in_path {
+            return true;
+        }
     }
     let digits = v.chars().filter(char::is_ascii_digit).count();
     let phone = phone_like(v) && digits >= 10 && (v.starts_with(['+', '(']) || PHONE_334.is_match(v));
@@ -1015,6 +1019,11 @@ mod tests {
         let id = "A1DB9D78-042F-42D5-8A14-885FD3DB4B9F";
         assert!(keep_despite_model(id, SecretKind::Key, "/Mail/V10/A1DB9D78-042F-42D5-8A14-885FD3DB4B9F/Data"));
         assert!(keep_despite_model(id, SecretKind::Other, "request id A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"));
+        // Called a key and not in a path: the model is believed.
+        assert!(!keep_despite_model(id, SecretKind::Key, "A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"));
+        for label in ["api_key A1DB9D78-042F-42D5-8A14-885FD3DB4B9F", "apiKey=/A1DB9D78-042F-42D5-8A14-885FD3DB4B9F/", "Authorization: Bearer A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"] {
+            assert!(!keep_despite_model(id, SecretKind::Other, label), "{label}");
+        }
         assert!(!keep_despite_model(id, SecretKind::Key, "API key: A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"));
         assert!(!keep_despite_model(id, SecretKind::Password, "A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"));
     }
