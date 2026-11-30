@@ -300,6 +300,8 @@ struct Shared {
     waiting_tries: Mutex<HashMap<PathBuf, u32>>,
     /// The model couldn't be reached for a sealed picture: none is tried again before this.
     waiting_put_off: Mutex<Instant>,
+    /// How long steps took, not yet written down (developer mode). Taken alone.
+    timed: Mutex<Vec<Timing>>,
     /// Model key -> how many requests it answers at once, and when that was learnt. Taken alone.
     slots: Mutex<HashMap<String, (Instant, u32)>>,
     /// Pictures being described right now, so two describers never take the same one. Lock order: this, then store.
@@ -340,7 +342,7 @@ impl Engine {
         let root = PathBuf::from(root);
         let store = Store::open(&root)?;
         if !config.developer {
-            if let Err(e) = store.dev_clear() {
+            if let Err(e) = store.dev_clear().and_then(|_| store.timing_clear()) {
                 log::error!("the developer log couldn't be cleared: {e} [AIMG-DEVCLEAR0]");
             }
         }
@@ -354,7 +356,7 @@ impl Engine {
             hasher: RandomState::new(), forgotten: Default::default(), loaded_by_us: Default::default(),
             last_lm_use: Mutex::new(Instant::now()), lm_state: Mutex::new(LmState::Unknown), links: Default::default(),
             discarded: AtomicU64::new(0), reason: Default::default(), busy: AtomicBool::new(false),
-            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_trouble: Default::default(), slots: Default::default(), describing_ids: Default::default(),
+            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_trouble: Default::default(), slots: Default::default(), describing_ids: Default::default(), timed: Default::default(),
         });
         for (name, f) in [("afterimage-save", save_loop as fn(Arc<Shared>)), ("afterimage-index", index_loop)] {
             let s = s.clone();
@@ -381,7 +383,8 @@ impl Engine {
             lock(&self.s.clean).clear();
         }
         if !config.developer {
-            if let Err(e) = store.dev_clear() {
+            lock(&self.s.timed).clear();
+            if let Err(e) = store.dev_clear().and_then(|_| store.timing_clear()) {
                 log::error!("the developer log couldn't be cleared: {e} [AIMG-DEVCLEAR]");
             }
         }
@@ -658,6 +661,8 @@ impl Engine {
         let mut doing = lock(&self.s.now_doing);
         let store = lock(&self.s.store);
         store.dev_forget(from, to)?;
+        lock(&self.s.timed).retain(|t| !(from..to).contains(&t.at));
+        store.timing_forget(from, to)?;
         store.activity_forget(from, to)?;
         lock(&self.s.cleared).clear();
         // What is going on right now is inside "everything so far".
@@ -723,6 +728,31 @@ impl Engine {
     }
     pub fn dev_clear(&self) -> Result<(), EngineError> {
         Ok(lock(&self.s.store).dev_clear()?)
+    }
+
+    /// How long recent steps took, newest first. Kept only in developer mode.
+    pub fn timings(&self, limit: u32) -> Result<Vec<Timing>, EngineError> {
+        self.s.flush_timed();
+        Ok(lock(&self.s.store).timing_list(limit)?)
+    }
+    /// The same, summed up by step, model, host, thinking level and size of screenshot.
+    pub fn timing_summary(&self) -> Result<Vec<TimingGroup>, EngineError> {
+        self.s.flush_timed();
+        Ok(lock(&self.s.store).timing_summary()?)
+    }
+    /// Every timing as a spreadsheet, oldest first.
+    pub fn timings_csv(&self) -> Result<String, EngineError> {
+        self.s.flush_timed();
+        let mut out = String::from("at,op,ms,ok,model,host,effort,pixels,lines,requests,slots\n");
+        let q = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
+        for t in lock(&self.s.store).timing_list(200_000)?.into_iter().rev() {
+            out += &format!("{},{},{},{},{},{},{},{},{},{},{}\n", t.at, t.op, t.ms, t.ok, q(&t.model), q(&t.host), q(&t.effort), t.pixels, t.lines, t.requests, t.slots);
+        }
+        Ok(out)
+    }
+    pub fn timings_clear(&self) -> Result<(), EngineError> {
+        lock(&self.s.timed).clear();
+        Ok(lock(&self.s.store).timing_clear()?)
     }
 
     pub fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
@@ -848,6 +878,44 @@ impl Shared {
         })
     }
 
+    /// Note how long a step took, in developer mode. `model`: the one asked, or "" if none was.
+    // AIDEV-NOTE: privacy-critical. Numbers and names only. Nothing of the screen may be passed in here.
+    #[allow(clippy::too_many_arguments)]
+    fn timed(&self, op: &str, started: Instant, ok: bool, model: &str, effort: &str, pixels: u64, lines: usize, requests: usize) {
+        let host = {
+            let c = lock(&self.config);
+            if !c.developer {
+                return;
+            }
+            if model.is_empty() { String::new() } else { url::Url::parse(&c.lm_url).ok().and_then(|u| u.host_str().map(|h| format!("{h}:{}", u.port_or_known_default().unwrap_or(0)))).unwrap_or_default() }
+        };
+        let slots = if model.is_empty() { 0 } else { self.slots_of(model) };
+        let mut b = lock(&self.timed);
+        if b.len() < 20_000 {
+            b.push(Timing { at: now_ms(), op: op.into(), ms: started.elapsed().as_millis() as u64, ok, model: model.into(), host, effort: if model.is_empty() { String::new() } else { effort.into() }, pixels, lines: lines as u32, requests: requests as u32, slots });
+        }
+    }
+
+    /// Write down what `timed` has gathered.
+    fn flush_timed(&self) {
+        let rows = std::mem::take(&mut *lock(&self.timed));
+        if rows.is_empty() {
+            return;
+        }
+        // Lock order: store, then config. Forgotten while it was waiting to be written: not written.
+        let store = lock(&self.store);
+        if !lock(&self.config).developer {
+            return;
+        }
+        let rows: Vec<Timing> = {
+            let forgotten = lock(&self.forgotten);
+            rows.into_iter().filter(|t| !forgotten.iter().any(|x| (x.from..x.to).contains(&t.at) && t.at <= x.asked)).collect()
+        };
+        if let Err(e) = store.timing_add(&rows) {
+            log::error!("timings couldn't be written: {e} [AIMG-TIMED]");
+        }
+    }
+
     /// The model is being left alone until nobody is at the Mac.
     fn held(&self) -> bool {
         lock(&self.config).defer_ai && !self.idle.load(SeqCst)
@@ -862,9 +930,11 @@ impl Shared {
         let made = std::fs::create_dir_all(&dir).and_then(|_| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)));
         let rest = waiting::Rest { lines: f.lines, moment: f.moment, display_key: f.display_key, covers: f.covers, context: f.context };
         let path = waiting::path(&self.root, rest.moment.taken_at, &rest.moment.bundle_id);
+        let started = Instant::now();
         let sealed = made.map_err(|e| e.to_string()).and_then(|_| serde_json::to_vec(&rest).map_err(|e| e.to_string())).and_then(|bytes| {
             self.host.stash(f.rgba.clone(), f.width, f.height, f.stride, bytes, path.to_string_lossy().into_owned()).map_err(|e| e.to_string())
         });
+        self.timed("seal", started, sealed.is_ok(), "", "", f.width as u64 * f.height as u64, rest.lines.len(), 0);
         if let Err(e) = sealed {
             let _ = std::fs::remove_file(&path);
             // Kept rather than lost: it is checked now, model and all, and the person is told why (`Status.waiting_trouble`).
@@ -913,11 +983,13 @@ impl Shared {
         let mut opened: Vec<(waiting::Entry, Frame)> = Vec::new();
         let mut any = false;
         for e in entries {
+            let started = Instant::now();
             let frame = self.host.unstash(e.path.to_string_lossy().into_owned()).map_err(|x| x.to_string()).and_then(|st| {
                 // Never the parser's own words: they can quote what it was reading.
                 let rest: waiting::Rest = serde_json::from_slice(&st.rest).map_err(|_| "its contents couldn't be read".to_owned())?;
                 Ok(Frame { rgba: st.rgba, width: st.width, height: st.height, stride: st.stride, lines: rest.lines, moment: rest.moment, display_key: rest.display_key, covers: rest.covers, context: rest.context })
             });
+            self.timed("open", started, frame.is_ok(), "", "", frame.as_ref().map_or(0, |f| f.width as u64 * f.height as u64), frame.as_ref().map_or(0, |f| f.lines.len()), 0);
             match frame {
                 Ok(f) => opened.push((e, f)),
                 Err(why) => {
@@ -985,6 +1057,9 @@ impl Shared {
                 }
             }
             if done {
+                // From when it was taken to when it was dealt with.
+                let since = Instant::now().checked_sub(Duration::from_millis((now_ms() - e.taken_at).max(0) as u64)).unwrap_or_else(Instant::now);
+                self.timed("waited", since, result.is_ok(), "", "", f.width as u64 * f.height as u64, f.lines.len(), 0);
                 lock(&self.waiting_tries).remove(&e.path);
                 if let Err(x) = std::fs::remove_file(&e.path) {
                     if x.kind() != std::io::ErrorKind::NotFound {
@@ -1060,7 +1135,13 @@ impl Shared {
         let c = lock(&self.config).clone();
         let mut st = lock(&self.store);
         // The state, not the moment it changed: with developer mode off there is no log.
-        if c.developer { st.dev_trim(now_ms(), 7, 5000)? } else { st.dev_clear()? }
+        if c.developer {
+            st.dev_trim(now_ms(), 7, 5000)?;
+            st.timing_trim(now_ms(), 30, 200_000)?;
+        } else {
+            st.dev_clear()?;
+            st.timing_clear()?;
+        }
         if c.max_age_days > 0 {
             let cut = now_ms() - c.max_age_days as i64 * 86_400_000;
             st.activity_expire(cut)?;
@@ -1226,13 +1307,19 @@ impl Shared {
         let Laid { all, own, hits, .. } = lay_out(f);
         let known: Vec<Hit> = hits.iter().filter(|h| h.line < own).cloned().collect();
         let (mut found, mut tape) = (Vec::new(), lm::Tape::default());
+        let started = Instant::now();
         let checked = self.ai_hits(&c, &mut tape, &all[..own], &known, &mut found, alongside).map_err(|e| e.to_string());
-        Pre { found, checked, calls: take(&tape) }
+        let calls = take(&tape);
+        self.timed("check", started, checked.is_ok(), &c.model, &c.reasoning, f.width as u64 * f.height as u64, f.lines.len(), asks(&calls));
+        Pre { found, checked, calls }
     }
 
     fn process_with(&self, f: &mut Frame, arrived: u64, require_ai: bool, pre: Option<&Pre>) -> Result<(), String> {
         let mut tape = lm::Tape::default();
+        let (started, pixels, lines) = (Instant::now(), f.width as u64 * f.height as u64, f.lines.len());
         let r = self.process_taped(f, arrived, require_ai, &mut tape, pre);
+        // The whole of it: checking (unless done ahead), hiding, encoding, writing.
+        self.timed("save", started, r.is_ok(), "", "", pixels, lines, 0);
         let calls = take(&tape);
         match &r {
             Ok(Some((id, hits, checked, all))) => self.note(devlog::checks(calls, all, checked.then_some(hits.as_slice()), Some(*id))),
@@ -1259,7 +1346,12 @@ impl Shared {
                 found = p.found.clone();
                 p.checked.clone()
             }
-            None => self.ai_hits(&c, tape, &all[..own], &known, &mut found, 1).map_err(|e| e.to_string()),
+            None => {
+                let started = Instant::now();
+                let r = self.ai_hits(&c, tape, &all[..own], &known, &mut found, 1).map_err(|e| e.to_string());
+                self.timed("check", started, r.is_ok(), &c.model, &c.reasoning, f.width as u64 * f.height as u64, shown, asks(&lock(tape)));
+                r
+            }
         };
         hits.extend(found);
         if windowed {
@@ -1374,6 +1466,11 @@ impl Shared {
             }
         }
     }
+}
+
+/// How many of these calls asked the model something.
+fn asks(calls: &[lm::Call]) -> usize {
+    calls.iter().filter(|c| c.path == "/v1/chat/completions").count()
 }
 
 /// A frame's text as the checks see it: its own lines, its title and address, then what else was on screen.
@@ -1616,6 +1713,7 @@ fn index_loop(s: Arc<Shared>) {
                 log::error!("retention failed: {e} [AIMG-RETAIN]");
             }
         }
+        s.flush_timed();
         if s.held() {
             // Somebody is at the Mac and the model is theirs.
             std::thread::sleep(Duration::from_millis(2000));
@@ -1758,8 +1856,13 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
     let waiting = || (!room && (s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty())) || s.held();
     let ask = |how: lm::Detail| -> Result<(String, Vec<String>), lm::LmError> {
         let img = s.host.model_image(shot.path.clone(), how.picture_edge).map_err(|e| lm::LmError::Model(e.to_string()))?;
+        let started = Instant::now();
         let r = l.describe(&c.model, &img, &shot.moment.app_name, &shot.moment.window_title, &body, how, &waiting);
         *lock(&s.last_lm_use) = Instant::now();
+        // One that gave way was never finished: its time says nothing.
+        if !matches!(r, Err(lm::LmError::Yielded)) {
+            s.timed(if how.long { "describe-full" } else { "describe" }, started, r.is_ok(), &c.model, &c.reasoning, shot.width as u64 * shot.height as u64, body.lines().count(), 1);
+        }
         r
     };
     let yielded = || {
@@ -1864,9 +1967,13 @@ fn deepen_one(s: &Shared) -> Result<bool, String> {
         now.idle_model == c.idle_model && now.describe != DescribeWhen::Never
     };
     let stop = || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty() || !s.idle.load(SeqCst) || !still_wanted() || s.held();
+    let started = Instant::now();
     let answer = s.host.model_image(shot.path.clone(), how.picture_edge).map_err(|e| lm::LmError::Model(e.to_string()))
         .and_then(|img| l.describe(&c.idle_model, &img, &shot.moment.app_name, &shot.moment.window_title, &body, how, &stop));
     *lock(&s.last_lm_use) = Instant::now();
+    if !matches!(answer, Err(lm::LmError::Yielded)) {
+        s.timed("second-pass", started, answer.is_ok(), &c.idle_model, &c.idle_reasoning, shot.width as u64 * shot.height as u64, body.lines().count(), 1);
+    }
     match answer {
         Ok((text, _)) => {
             // AIDEV-NOTE: privacy-critical. An old picture's secrets are no longer remembered, and a long account says
@@ -1937,7 +2044,10 @@ fn embed_shot(s: &Shared, l: &lm::Lm, c: &Config, shot: &Shot, description: &str
     let description: String = description.chars().take(1500).collect();
     let head: String = format!("{}{} {} {}\n{}", style.document, shot.moment.app_name, shot.moment.window_title, description, body).chars().take(3500).collect();
     s.ensure(l, &c.embed_model, 2048)?;
-    l.embed(&c.embed_model, &head, 30)
+    let started = Instant::now();
+    let r = l.embed(&c.embed_model, &head, 30);
+    s.timed("embed", started, r.is_ok(), &c.embed_model, "", shot.width as u64 * shot.height as u64, body.lines().count(), 1);
+    r
 }
 
 /// After a change of embedding model, remake one picture's vector from what is already saved about it.
@@ -2229,6 +2339,44 @@ mod tests {
         let most = peak.load(SeqCst);
         // One place is always left for a picture that needs checking.
         assert!((2..=3).contains(&most), "{most}");
+        e.shutdown();
+    }
+
+    #[test]
+    fn developer_mode_keeps_how_long_each_step_took_and_nothing_of_what_was_on_screen() {
+        const CLEAN: &str = r#"{"findings":[],"description":"a quiet screen","tags":[]}"#;
+        let d = tempfile::tempdir().unwrap();
+        let url = fake_lm(CLEAN, 200);
+        let c = Config { lm_url: url.clone(), developer: true, describe: DescribeWhen::Always, reasoning: "low".into(), ..config(true) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c.clone(), Arc::new(FakeHost(Default::default()))).unwrap();
+        e.ingest(frame(now_ms()));
+        wait(|| e.stats().unwrap().count == 1 && e.stats().unwrap().pending == 0);
+        wait(|| e.timings(100).unwrap().iter().any(|t| t.op == "describe"));
+        let t = e.timings(100).unwrap();
+        let of = |op: &str| t.iter().find(|x| x.op == op).unwrap_or_else(|| panic!("no {op} in {:?}", t.iter().map(|x| &x.op).collect::<Vec<_>>()));
+        let check = of("check");
+        assert_eq!((check.model.as_str(), check.host.as_str(), check.effort.as_str(), check.pixels, check.lines, check.requests, check.ok), ("m", url.trim_start_matches("http://"), "low", 10_000, 3, 1, true));
+        assert!(of("save").ok && of("save").model.is_empty() && of("describe").pixels == 10_000);
+        // Numbers and names only: nothing that was on the screen.
+        let csv = e.timings_csv().unwrap();
+        assert!(csv.starts_with("at,op,ms,ok,model,host,effort,pixels,lines,requests,slots\n") && csv.lines().count() >= 4);
+        assert!(!csv.contains("hunter22") && !csv.contains("hello") && !csv.contains("login"));
+        let groups = e.timing_summary().unwrap();
+        let g = groups.iter().find(|g| g.op == "check").unwrap();
+        assert_eq!((g.count, g.failed, g.model.as_str(), g.size.as_str()), (1, 0, "m", "under 2 MP"));
+        // Forgetting the time takes its numbers too, and so does switching developer mode off.
+        e.ingest(frame(now_ms()));
+        wait(|| e.timings(100).unwrap().iter().filter(|x| x.op == "save").count() == 2);
+        e.forget(0, now_ms() + 1000).unwrap();
+        assert!(e.timings(100).unwrap().is_empty());
+        e.ingest(frame(now_ms() + 5000));
+        wait(|| !e.timings(100).unwrap().is_empty());
+        e.set_config(Config { developer: false, ..c });
+        assert!(e.timings(100).unwrap().is_empty());
+        e.ingest(frame(now_ms() + 9000));
+        wait(|| e.stats().unwrap().count == 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(e.timings(100).unwrap().is_empty());
         e.shutdown();
     }
 

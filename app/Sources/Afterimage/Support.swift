@@ -65,6 +65,29 @@ enum Words {
         let m = seconds / 60
         return m < 60 ? "Nobody at the Mac for \(m) min" : "Nobody at the Mac for \(m / 60) h \(m % 60) min"
     }
+    /// A timed step, in plain words.
+    static func timingStep(_ op: String) -> String {
+        switch op {
+        case "check": "Secret check by the model"
+        case "save": "Whole save (check, hide, encode, write)"
+        case "describe": "Description"
+        case "describe-full": "Full description"
+        case "embed": "Search vector"
+        case "second-pass": "Second pass"
+        case "seal": "Encrypt to wait"
+        case "open": "Decrypt from waiting"
+        case "waited": "Time spent waiting"
+        default: op
+        }
+    }
+    static func duration(ms: UInt64) -> String {
+        switch ms {
+        case ..<1000: "\(ms) ms"
+        case ..<60_000: String(format: "%.1f s", Double(ms) / 1000)
+        case ..<3_600_000: String(format: "%.1f min", Double(ms) / 60_000)
+        default: String(format: "%.1f h", Double(ms) / 3_600_000)
+        }
+    }
     /// What each choice of description costs and gives.
     static func describeDetail(_ choice: String) -> String {
         switch choice {
