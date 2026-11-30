@@ -107,6 +107,11 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   required; while the model can't be reached it stays sealed. Forget, `drop_queued` and retention remove waiting files by
   name. Live: `AFTERIMAGE_LIVE=1 AFTERIMAGE_DEFER=1 swift run afterimage-checks seed <dir> ../fixtures`.
 
+- Several requests at once: `ModelInfo.parallel` is what LM Studio says the loaded model answers at once (`Shared::slots_of`,
+  refreshed in `ensure`). The secret check sends that many chunks of one picture together; `describers()` (slots - 1, at most
+  `DESCRIBERS`) descriptions run side by side on `describe_loop` threads, and with more than one slot a description no longer
+  gives way to a check. One slot: everything as before, one request at a time.
+
 ## Conventions & Patterns
 
 - Privacy is the product: when unsure, don't capture. A new signal may only add hiding, never remove it.

@@ -303,10 +303,11 @@ impl Store {
         Ok(id)
     }
 
-    /// Next shot awaiting a description: (shot, text body).
-    pub fn next_pending(&self) -> Res<Option<(Shot, String)>> {
+    /// Next shot awaiting a description: (shot, text body). `taken`: ones somebody is already describing.
+    pub fn next_pending(&self, taken: &[i64]) -> Res<Option<(Shot, String)>> {
+        let not = taken.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
         self.db
-            .query_row(&format!("SELECT {COLS}, s.lines FROM shots s WHERE indexed=0 AND attempts<3 ORDER BY id DESC LIMIT 1"), [], |r| {
+            .query_row(&format!("SELECT {COLS}, s.lines FROM shots s WHERE indexed=0 AND attempts<3 AND id NOT IN ({not}) ORDER BY id DESC LIMIT 1"), [], |r| {
                 let lines: Vec<IndexedLine> = serde_json::from_str(&r.get::<_, String>(LINES_COL)?).unwrap_or_default();
                 Ok((row_to_shot(&self.root, r)?, lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n")))
             })
