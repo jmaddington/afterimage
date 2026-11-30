@@ -49,6 +49,11 @@ public final class Vault: @unchecked Sendable {
             add[kSecAttrSynchronizable as String] = false
             add[kSecAttrLabel as String] = "Afterimage waiting pictures"
             let a = SecItemAdd(add as CFDictionary, nil)
+            if a == errSecDuplicateItem {
+                // Another copy of Afterimage made it in the same moment: theirs is the key.
+                var theirs: CFTypeRef?
+                if SecItemCopyMatching(q as CFDictionary, &theirs) == errSecSuccess, let d = theirs as? Data, d.count == 32 { return SymmetricKey(data: d) }
+            }
             guard a == errSecSuccess else { throw Failure.key("Keychain said \(a)") }
             return k
         }

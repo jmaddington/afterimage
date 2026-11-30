@@ -216,6 +216,9 @@ pub struct Status {
     /// Pictures sealed on disk until the model may check them.
     #[uniffi(default = 0)]
     pub waiting: u32,
+    /// Why pictures that should wait are being checked at once instead. Empty: nothing is wrong.
+    #[uniffi(default = "")]
+    pub waiting_trouble: String,
 }
 
 /// A request to forget a span of time.
@@ -294,6 +297,8 @@ struct Shared {
     waiting_tries: Mutex<HashMap<PathBuf, u32>>,
     /// The model couldn't be reached for a sealed picture: none is tried again before this.
     waiting_put_off: Mutex<Instant>,
+    /// Why pictures aren't being set aside though they should be. Empty: nothing is wrong.
+    waiting_trouble: Mutex<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -340,7 +345,7 @@ impl Engine {
             hasher: RandomState::new(), forgotten: Default::default(), loaded_by_us: Default::default(),
             last_lm_use: Mutex::new(Instant::now()), lm_state: Mutex::new(LmState::Unknown), links: Default::default(),
             discarded: AtomicU64::new(0), reason: Default::default(), busy: AtomicBool::new(false),
-            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()),
+            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_trouble: Default::default(),
         });
         for (name, f) in [("afterimage-save", save_loop as fn(Arc<Shared>)), ("afterimage-index", index_loop)] {
             let s = s.clone();
@@ -671,11 +676,12 @@ impl Engine {
         q.frames.retain(|(_, f)| !bundle_ids.contains(&f.moment.bundle_id.to_lowercase()));
         let mut d = lock(&self.s.dropped);
         let asked = now_ms();
+        // Those sealed on disk as well; after the mark, as in `forget`. Only the apps named now: one shut out or
+        // cleared earlier may have been let back in since.
+        let apps: Vec<u64> = bundle_ids.iter().map(|b| waiting::app(b)).collect();
         d.extend(bundle_ids.into_iter().map(|b| (b, upto, asked)));
         let extra = d.len().saturating_sub(256);
         d.drain(..extra);
-        // Those sealed on disk as well; after the mark, as in `forget`.
-        let apps: Vec<u64> = d.iter().map(|(b, _, _)| waiting::app(b)).collect();
         drop(d);
         drop(q);
         waiting::remove(&self.s.root, |e| apps.contains(&e.app));
@@ -742,6 +748,7 @@ impl Engine {
             busy: self.s.busy.load(SeqCst),
             describing: self.s.describing.load(SeqCst),
             waiting: waiting::count(&self.s.root),
+            waiting_trouble: lock(&self.s.waiting_trouble).clone(),
         }
     }
 
@@ -846,10 +853,13 @@ impl Shared {
         });
         if let Err(e) = sealed {
             let _ = std::fs::remove_file(&path);
+            // Kept rather than lost: it is checked now, model and all, and the person is told why (`Status.waiting_trouble`).
             log::error!("a picture couldn't be put aside and is checked now: {e} [AIMG-WAITPUT]");
+            *lock(&self.waiting_trouble) = "Screenshots can't be set aside, so the model is being used now".into();
             let waiting::Rest { lines, moment, display_key, covers, context } = rest;
             return Err(Box::new(Frame { rgba: f.rgba, width: f.width, height: f.height, stride: f.stride, lines, moment, display_key, covers, context }));
         }
+        lock(&self.waiting_trouble).clear();
         let at = rest.moment.taken_at;
         let app = rest.moment.bundle_id.to_lowercase();
         let unwanted = lock(&self.forgotten).iter().any(|x| (x.from..x.to).contains(&at) && (arrived <= x.upto || at <= x.asked))
@@ -877,7 +887,8 @@ impl Shared {
         }
         let Some(e) = waiting::list(&self.root).into_iter().find(|e| lock(&self.waiting_tries).get(&e.path).is_none_or(|n| *n < 6)) else { return false };
         let opened = self.host.unstash(e.path.to_string_lossy().into_owned()).map_err(|x| x.to_string()).and_then(|st| {
-            let rest: waiting::Rest = serde_json::from_slice(&st.rest).map_err(|x| x.to_string())?;
+            // Never the parser's own words: they can quote what it was reading.
+            let rest: waiting::Rest = serde_json::from_slice(&st.rest).map_err(|_| "its contents couldn't be read".to_owned())?;
             Ok(Frame { rgba: st.rgba, width: st.width, height: st.height, stride: st.stride, lines: rest.lines, moment: rest.moment, display_key: rest.display_key, covers: rest.covers, context: rest.context })
         });
         let mut f = match opened {
@@ -908,8 +919,9 @@ impl Shared {
         let mut result = run(&mut f, true);
         let mut done = true;
         if result.is_err() && !f.rgba.is_empty() {
-            // Not checked. With the model answering, that is this picture's doing and counts against it.
-            let reachable = self.lm(&c).is_ok_and(|l| l.models().is_ok());
+            // Not checked. Only with the model there, loaded and answering is that this picture's doing and counted
+            // against it. LM Studio up without the model is no different from LM Studio off: everything stays sealed.
+            let reachable = self.lm(&c).is_ok_and(|l| self.ensure(&l, &c.model, c.context()).is_ok());
             let tries = {
                 let mut t = lock(&self.waiting_tries);
                 let n = t.entry(e.path.clone()).or_insert(0);
@@ -925,8 +937,14 @@ impl Shared {
             }
         }
         if done {
-            let _ = std::fs::remove_file(&e.path);
             lock(&self.waiting_tries).remove(&e.path);
+            if let Err(x) = std::fs::remove_file(&e.path) {
+                if x.kind() != std::io::ErrorKind::NotFound {
+                    // Dealt with but still there: passed over for this run, or it would be saved again and again.
+                    log::error!("a waiting picture was saved but its file couldn't be removed: {x} [AIMG-WAITKEEP]");
+                    lock(&self.waiting_tries).insert(e.path.clone(), u32::MAX / 2);
+                }
+            }
             if let Err(why) = &result {
                 log::warn!("waiting picture not saved: {why} [AIMG-WAITNOSAVE]");
                 self.discard(why, &f.display_key);
@@ -1857,6 +1875,21 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_picture_stays_sealed_while_lm_studio_is_up_without_the_model() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        // LM Studio answers, but has never heard of this model.
+        let c = Config { lm_url: fake_lm(FOUND, 200), model: "gone".into(), defer_ai: true, ..config(false) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c, h.clone()).unwrap();
+        e.ingest(secretive(1000));
+        wait(|| e.status().waiting == 1);
+        e.set_idle(true);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!((e.stats().unwrap().count, e.status().waiting, e.status().discarded), (0, 1, 0));
+        e.shutdown();
+    }
+
+    #[test]
     fn forgetting_and_shutting_an_app_out_reach_the_pictures_put_aside() {
         let d = tempfile::tempdir().unwrap();
         let h = Arc::new(FakeHost(Default::default()));
@@ -1873,6 +1906,16 @@ mod tests {
         e.forget(900, 1100).unwrap();
         assert_eq!(e.status().waiting, 3);
         e.drop_queued(vec!["COM.b".into()]);
+        assert_eq!(e.status().waiting, 2);
+        // An app shut out earlier and let back in keeps what was taken of it since.
+        let later = now_ms() + 60_000;
+        let mut again = frame(later);
+        again.moment.bundle_id = "com.b".into();
+        e.ingest(again);
+        wait(|| e.status().waiting == 3);
+        e.drop_queued(vec!["com.zzz".into()]);
+        assert_eq!(e.status().waiting, 3);
+        e.forget(later - 5, later + 5).unwrap();
         assert_eq!(e.status().waiting, 2);
         e.delete_matching(Filter { bundle_id: Some("com.a".into()), ..Default::default() }).unwrap();
         assert_eq!(e.status().waiting, 1);
