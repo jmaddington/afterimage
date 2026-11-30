@@ -297,6 +297,10 @@ struct Shared {
     waiting_tries: Mutex<HashMap<PathBuf, u32>>,
     /// The model couldn't be reached for a sealed picture: none is tried again before this.
     waiting_put_off: Mutex<Instant>,
+    /// Model key -> how many requests it answers at once, and when that was learnt. Taken alone.
+    slots: Mutex<HashMap<String, (Instant, u32)>>,
+    /// Pictures being described right now, so two describers never take the same one. Lock order: this, then store.
+    describing_ids: Mutex<HashSet<i64>>,
     /// Why pictures aren't being set aside though they should be. Empty: nothing is wrong.
     waiting_trouble: Mutex<String>,
 }
@@ -316,6 +320,8 @@ const QUEUE_CAP: usize = 12;
 /// Displays are few, windows come and go: past this many thumbprints the oldest knowledge is let go.
 const PRINTS_CAP: usize = 256;
 const CONTEXT: u32 = 8192;
+/// The most descriptions ever written at once, however many requests the model takes.
+const DESCRIBERS: u32 = 4;
 const CHUNK_CHARS: usize = 5000;
 const CHUNK_LINES: usize = 90;
 
@@ -345,11 +351,16 @@ impl Engine {
             hasher: RandomState::new(), forgotten: Default::default(), loaded_by_us: Default::default(),
             last_lm_use: Mutex::new(Instant::now()), lm_state: Mutex::new(LmState::Unknown), links: Default::default(),
             discarded: AtomicU64::new(0), reason: Default::default(), busy: AtomicBool::new(false),
-            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_trouble: Default::default(),
+            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_trouble: Default::default(), slots: Default::default(), describing_ids: Default::default(),
         });
         for (name, f) in [("afterimage-save", save_loop as fn(Arc<Shared>)), ("afterimage-index", index_loop)] {
             let s = s.clone();
             std::thread::Builder::new().name(name.into()).spawn(move || f(s)).map_err(|e| EngineError::Failed(e.to_string()))?;
+        }
+        // More hands for descriptions, used only while the model says it answers several requests at once.
+        for n in 1..DESCRIBERS {
+            let s = s.clone();
+            std::thread::Builder::new().name(format!("afterimage-describe-{n}")).spawn(move || describe_loop(s, n)).map_err(|e| EngineError::Failed(e.to_string()))?;
         }
         Ok(Arc::new(Self { s }))
     }
@@ -960,10 +971,28 @@ impl Shared {
         *lock(&self.last_lm_use) = Instant::now();
         // Held across the load so two threads can't load the same model twice.
         let mut ours = lock(&self.loaded_by_us);
-        if l.ensure_loaded(key, ctx)? {
+        let loaded = l.ensure_loaded(key, ctx)?;
+        if loaded {
             ours.insert(key.into());
         }
+        drop(ours);
+        // Asked again now and then: somebody may have loaded it differently since.
+        let stale = lock(&self.slots).get(key).is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(30));
+        if loaded || stale {
+            let n = l.slots(key);
+            lock(&self.slots).insert(key.into(), (Instant::now(), n));
+        }
         Ok(())
+    }
+
+    /// How many requests `key` answers at once, as last learnt. 1 until it has been asked.
+    fn slots_of(&self, key: &str) -> u32 {
+        lock(&self.slots).get(key).map_or(1, |(_, n)| *n)
+    }
+
+    /// How many descriptions may be written at once: one place is always left for a picture that needs checking.
+    fn describers(&self, key: &str) -> u32 {
+        self.slots_of(key).saturating_sub(1).clamp(1, DESCRIBERS)
     }
 
     fn unload_ours(&self) {
@@ -1042,6 +1071,7 @@ impl Shared {
         self.ensure(&l, &c.model, c.context())?;
 
         let mut unsure = HashSet::new();
+        let mut chunks = Vec::new();
         let mut at = 0;
         while at < text.len() {
             let mut end = at;
@@ -1050,13 +1080,45 @@ impl Shared {
                 chars += text[end].1.len();
                 end += 1;
             }
-            self.ask(&l, c, lines, &text[at..end], hits, &mut unsure)?;
-            *lock(&self.last_lm_use) = Instant::now();
+            chunks.push(at..end);
             if end == text.len() {
                 break;
             }
             // Overlap so a label and its value are never split. Always advance.
             at = end.saturating_sub(3).max(at + 1);
+        }
+        // As many at once as the model answers at once. Each writes to a list of its own; all of them are joined,
+        // in order, whatever went wrong with any, so nothing found is thrown away.
+        let mut failed = None;
+        for batch in chunks.chunks(self.slots_of(&c.model).max(1) as usize) {
+            let answers: Vec<(Vec<Hit>, HashSet<usize>, Result<(), lm::LmError>)> = std::thread::scope(|sc| {
+                let asked: Vec<_> = batch
+                    .iter()
+                    .map(|r| {
+                        let (l, text) = (&l, &text[r.clone()]);
+                        sc.spawn(move || {
+                            let (mut found, mut unsure) = (Vec::new(), HashSet::new());
+                            let r = self.ask(l, c, lines, text, &mut found, &mut unsure);
+                            (found, unsure, r)
+                        })
+                    })
+                    .collect();
+                asked.into_iter().map(|t| t.join().unwrap_or_else(|_| (Vec::new(), HashSet::new(), Err(lm::LmError::BadAnswer("panic"))))).collect()
+            });
+            *lock(&self.last_lm_use) = Instant::now();
+            for (found, more, r) in answers {
+                hits.extend(found);
+                unsure.extend(more);
+                if failed.is_none() {
+                    failed = r.err();
+                }
+            }
+            if failed.is_some() {
+                break;
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         let dirty: HashSet<usize> = hits.iter().chain(known).map(|h| h.line).chain(unsure).collect();
         let mut clean = lock(&self.clean);
@@ -1484,6 +1546,29 @@ fn index_loop(s: Arc<Shared>) {
     }
 }
 
+/// One more hand for descriptions. Works only while the model answers enough requests at once to give it a place.
+fn describe_loop(s: Arc<Shared>, n: u32) {
+    loop {
+        if lock(&s.queue).stop {
+            return;
+        }
+        let model = lock(&s.config).model.clone();
+        let did = if n < s.describers(&model) && !s.held() { describe_one(&s) } else { Ok(false) };
+        let nap = match did {
+            Ok(true) => {
+                s.host.library_changed();
+                50
+            }
+            Ok(false) => 2000,
+            Err(e) => {
+                log::warn!("description failed: {e} [AIMG-DESCFAIL2]");
+                8000
+            }
+        };
+        std::thread::sleep(Duration::from_millis(nap));
+    }
+}
+
 /// The model's own words, made safe to keep: what the rules catch, and any secret lately found on screen, however
 /// it is spaced, cased or broken across rows.
 // AIDEV-NOTE: privacy-critical. The model sees the picture; a secret the hiding missed in pixels can come back as words.
@@ -1531,15 +1616,31 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
         DescribeWhen::PluggedIn => s.on_power.load(SeqCst) && s.calm.load(SeqCst),
         DescribeWhen::Always => s.calm.load(SeqCst),
     };
-    // Saving always goes first: a frame waiting to be checked is a secret waiting in RAM.
-    if !allowed || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty() {
+    // Saving always goes first: a frame waiting to be checked is a secret waiting in RAM. A model that answers
+    // several requests at once has a place kept free for it (`describers`), so there is nothing to give way for.
+    let room = s.slots_of(&c.model) > 1;
+    if !allowed || (!room && (s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty())) {
         return Ok(false);
     }
     // One that gave way isn't started again at once: each start costs the model the whole prompt.
     if Instant::now() < *lock(&s.put_off) {
         return Ok(false);
     }
-    let Some((shot, body)) = lock(&s.store).next_pending().map_err(|e| e.to_string())? else { return Ok(false) };
+    // Taken under the one lock, so two describers never start on the same picture; let go however this ends.
+    struct Mine<'a>(&'a Shared, i64);
+    impl Drop for Mine<'_> {
+        fn drop(&mut self) {
+            lock(&self.0.describing_ids).remove(&self.1);
+        }
+    }
+    let (shot, body, _mine) = {
+        let mut taken = lock(&s.describing_ids);
+        let ids: Vec<i64> = taken.iter().copied().collect();
+        let Some((shot, body)) = lock(&s.store).next_pending(&ids).map_err(|e| e.to_string())? else { return Ok(false) };
+        taken.insert(shot.id);
+        let id = shot.id;
+        (shot, body, Mine(s, id))
+    };
     let (l, tape) = s.taped(&c);
     let l = l.map_err(|e| e.to_string())?;
     // However this ends, what was said is logged against the picture.
@@ -1560,7 +1661,8 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
     };
     let (first, second) = c.details();
     // AIDEV-NOTE: privacy-critical. A picture waiting to be checked comes before any description, even one half written.
-    let waiting = || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty() || s.held();
+    // AIDEV-NOTE: unless the model answers several requests at once: then the check has a place of its own (`describers`).
+    let waiting = || (!room && (s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty())) || s.held();
     let ask = |how: lm::Detail| -> Result<(String, Vec<String>), lm::LmError> {
         let img = s.host.model_image(shot.path.clone(), how.picture_edge).map_err(|e| lm::LmError::Model(e.to_string()))?;
         let r = l.describe(&c.model, &img, &shot.moment.app_name, &shot.moment.window_title, &body, how, &waiting);
@@ -1932,6 +2034,59 @@ mod tests {
         wait(|| e.status().waiting == 2);
         e.s.retain().unwrap();
         assert_eq!(e.status().waiting, 1);
+        e.shutdown();
+    }
+
+    /// A screen with enough on it for several requests.
+    fn crowded(at: i64) -> Frame {
+        let mut f = frame(at);
+        f.lines = (0..400).map(|i| TextLine { text: format!("row {i} of the ledger, nothing to see"), rect: Rect { x: 0.1, y: i as f64 / 400.0, w: 0.5, h: 0.002 }, tokens: vec![], code: false }).collect();
+        f
+    }
+
+    #[test]
+    fn a_model_with_room_for_several_requests_is_sent_several() {
+        const CLEAN: &str = r#"{"findings":[],"description":"a ledger","tags":[]}"#;
+        let run = |slots: u32| {
+            let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let d = tempfile::tempdir().unwrap();
+            let c = Config { lm_url: fake_lm_slots(CLEAN, 200, usize::MAX, slots, peak.clone()), ..config(true) };
+            let e = Engine::new(d.path().to_string_lossy().into(), c, Arc::new(FakeHost(Default::default()))).unwrap();
+            e.ingest(crowded(1000));
+            wait(|| e.stats().unwrap().count == 1);
+            assert_eq!(e.status().discarded, 0);
+            e.shutdown();
+            peak.load(SeqCst)
+        };
+        // One at a time unless it says it takes more; then as many as it takes, and no more.
+        assert_eq!(run(1), 1);
+        let four = run(4);
+        assert!((2..=4).contains(&four), "{four}");
+    }
+
+    #[test]
+    fn descriptions_are_written_side_by_side_when_there_is_room() {
+        const CLEAN: &str = r#"{"findings":[],"description":"a quiet screen","tags":[]}"#;
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = tempfile::tempdir().unwrap();
+        let c = Config { lm_url: fake_lm_slots(CLEAN, 200, usize::MAX, 4, peak.clone()), describe: DescribeWhen::Never, ..config(true) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c.clone(), Arc::new(FakeHost(Default::default()))).unwrap();
+        for i in 0..6 {
+            let mut f = frame(1000 + i);
+            f.display_key = format!("d{i}");
+            f.lines[0].text = format!("hello world number {i}");
+            e.ingest(f);
+        }
+        wait(|| e.stats().unwrap().count == 6);
+        // Every check is over. What happens together from here on is descriptions.
+        peak.store(0, SeqCst);
+        e.set_config(Config { describe: DescribeWhen::Always, ..c });
+        wait(|| e.stats().unwrap().pending == 0);
+        let shots = e.list(Filter::default(), 10, 0).unwrap();
+        assert!(shots.iter().all(|s| s.description == "a quiet screen"), "each described once and whole");
+        let most = peak.load(SeqCst);
+        // One place is always left for a picture that needs checking.
+        assert!((2..=3).contains(&most), "{most}");
         e.shutdown();
     }
 
@@ -2369,13 +2524,19 @@ mod tests {
     }
     /// Answers `good` checks properly, then refuses.
     fn fake_lm_until(answer: &'static str, status: u16, good: usize) -> String {
+        fake_lm_slots(answer, status, good, 0, Default::default())
+    }
+    /// `slots`: how many requests the listing says the model takes at once (0: it doesn't say). Each answer then
+    /// takes a moment, and `peak` records the most that were being answered together.
+    fn fake_lm_slots(answer: &'static str, status: u16, good: usize, slots: u32, peak: Arc<std::sync::atomic::AtomicUsize>) -> String {
         use std::io::{Read, Write};
+        let together = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         std::thread::spawn(move || {
             for mut s in l.incoming().flatten() {
-                let asked = asked.clone();
+                let (asked, together, peak) = (asked.clone(), together.clone(), peak.clone());
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut chunk = [0; 4096];
@@ -2392,7 +2553,9 @@ mod tests {
                         if n == 0 { return; }
                         buf.extend_from_slice(&chunk[..n]);
                     }
-                    let (code, body) = if h.starts_with("get /api/v1/models") {
+                    let (code, body) = if h.starts_with("get /api/v1/models") && slots > 0 {
+                        (200, format!(r#"{{"models":[{{"key":"m","loaded_instances":[{{"id":"m","config":{{"context_length":8192,"parallel":{slots}}}}}],"type":"llm"}}]}}"#))
+                    } else if h.starts_with("get /api/v1/models") {
                         (200, r#"{"models":[{"key":"m","loaded_instances":[{}],"type":"llm"},{"key":"model-a","loaded_instances":[{}],"type":"embedding"},{"key":"model-b","loaded_instances":[{}],"type":"embedding"}]}"#.to_owned())
                     } else if h.starts_with("get /v1/models") {
                         // What can be asked right now. "old-name" is loaded but no longer in the library listing.
@@ -2406,6 +2569,11 @@ mod tests {
                     } else if asked.fetch_add(1, SeqCst) >= good {
                         (if status == 200 { 400 } else { status }, r#"{"error":{"message":"bad prompt: quartz-otter-9 was in it"}}"#.to_owned())
                     } else {
+                        if slots > 0 {
+                            peak.fetch_max(together.fetch_add(1, SeqCst) + 1, SeqCst);
+                            std::thread::sleep(Duration::from_millis(250));
+                            together.fetch_sub(1, SeqCst);
+                        }
                         // Asked for the full account, it says more, and repeats something it shouldn't.
                         let long = String::from_utf8_lossy(&buf[head..]).contains("Write a detailed account");
                         let content = if long { answer.replace(r#""description":""#, r#""description":"In full, password: hunter22\nthen "#) } else { answer.to_owned() };
@@ -2904,10 +3072,10 @@ mod tests {
         e.shutdown();
         drop(s);
         s = store::Store::open(&d.path().join("e")).unwrap();
-        let (shot, _) = s.next_pending().unwrap().unwrap();
+        let (shot, _) = s.next_pending(&[]).unwrap().unwrap();
         s.keep_brief(shot.id, "short", &["t".into()]).unwrap();
         // Still waiting, and the next try finds the short one already there.
-        let (again, _) = s.next_pending().unwrap().unwrap();
+        let (again, _) = s.next_pending(&[]).unwrap().unwrap();
         assert_eq!((again.id, again.description.as_str(), again.indexed, again.tags.len()), (shot.id, "short", false, 1));
         // Once the picture is finished it isn't touched.
         s.finish_index(shot.id, "short", "long", &[], None, "", "m").unwrap();

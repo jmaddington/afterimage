@@ -184,6 +184,9 @@ pub struct ModelInfo {
     /// The smallest context it is loaded with, when LM Studio says. None: not loaded, or not told.
     #[uniffi(default = None)]
     pub context: Option<u32>,
+    /// How many requests it answers at once, as loaded. 1 when not loaded or not told.
+    #[uniffi(default = 1)]
+    pub parallel: u32,
 }
 
 /// How much a description says and how much it is given to go on.
@@ -344,8 +347,14 @@ impl Lm {
                 loaded: m["loaded_instances"].as_array().is_some_and(|a| !a.is_empty()),
                 reasoning: m["capabilities"]["reasoning"]["allowed_options"].as_array().into_iter().flatten().filter_map(|o| o.as_str().map(str::to_owned)).collect(),
                 context: m["loaded_instances"].as_array().into_iter().flatten().filter_map(|i| i["config"]["context_length"].as_u64()).min().map(|c| c as u32),
+                parallel: m["loaded_instances"].as_array().into_iter().flatten().filter_map(|i| i["config"]["parallel"].as_u64()).min().map_or(1, |p| p.clamp(1, 16) as u32),
             })
             .collect())
+    }
+
+    /// How many requests `key` answers at once right now. 1 if it can't be asked.
+    pub fn slots(&self, key: &str) -> u32 {
+        self.models().ok().and_then(|ms| ms.into_iter().find(|m| m.key == key)).map_or(1, |m| m.parallel)
     }
 
     /// Use the model as it is loaded, or load it with a small context. Returns true if this call loaded it.
