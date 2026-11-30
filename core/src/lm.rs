@@ -203,9 +203,22 @@ impl Detail {
     }
 }
 
+/// The model's answer. With thinking on, some models (Qwen 3.6/3.8, Bonsai) write the answer the schema asked for
+/// where their thinking goes and leave the answer itself empty: then that is the answer, if it is JSON.
+// AIDEV-NOTE: only ever JSON from there: thinking in prose must never be taken for an answer and kept.
+fn answer(content: Option<&str>, thinking: Option<&str>) -> Option<String> {
+    match content {
+        Some(c) if !c.trim().is_empty() => Some(c.to_owned()),
+        c => match thinking.map(str::trim) {
+            Some(t) if t.starts_with('{') && serde_json::from_str::<Value>(t).is_ok() => Some(t.to_owned()),
+            _ => c.map(str::to_owned),
+        },
+    }
+}
+
 /// A streamed answer: the pieces joined, and how it ended ("stop", "length", or nothing if it broke off).
 fn read_stream(from: impl std::io::BufRead, stop: &dyn Fn() -> bool) -> Result<(String, String), LmError> {
-    let (mut text, mut end) = (String::new(), String::new());
+    let (mut text, mut end, mut thinking) = (String::new(), String::new(), String::new());
     for line in from.lines() {
         if stop() {
             return Err(LmError::Yielded);
@@ -223,11 +236,17 @@ fn read_stream(from: impl std::io::BufRead, stop: &dyn Fn() -> bool) -> Result<(
                 return Err(LmError::BadAnswer("too long"));
             }
         }
+        if let Some(piece) = c["delta"]["reasoning_content"].as_str() {
+            // Kept only in case it turns out to be the answer; bounded like the answer.
+            if thinking.len() < 1 << 20 {
+                thinking.push_str(piece);
+            }
+        }
         if let Some(e) = c["finish_reason"].as_str() {
             end = e.to_owned();
         }
     }
-    Ok((text, end))
+    Ok((answer(Some(&text), Some(&thinking)).unwrap_or_default(), end))
 }
 
 impl Lm {
@@ -353,7 +372,7 @@ impl Lm {
         if c["finish_reason"] != "stop" {
             return Err(LmError::BadAnswer("truncated"));
         }
-        c["message"]["content"].as_str().map(str::to_owned).ok_or(LmError::BadAnswer("empty"))
+        answer(c["message"]["content"].as_str(), c["message"]["reasoning_content"].as_str()).ok_or(LmError::BadAnswer("empty"))
     }
 
     /// As `chat`, but the answer is read as it is written and given up when `stop` says so.
@@ -404,8 +423,8 @@ impl Lm {
                 return Err(LmError::Model(format!("{status}: request refused")));
             }
             let c = &v["choices"][0];
-            let text = c["message"]["content"].as_str().ok_or(LmError::BadAnswer("empty"))?;
-            return Ok((text.to_owned(), c["finish_reason"].as_str().unwrap_or_default().to_owned()));
+            let text = answer(c["message"]["content"].as_str(), c["message"]["reasoning_content"].as_str()).ok_or(LmError::BadAnswer("empty"))?;
+            return Ok((text, c["finish_reason"].as_str().unwrap_or_default().to_owned()));
         }
         // Bounded before it is buffered: a server can't make this grow without end.
         read_stream(std::io::BufReader::new(std::io::Read::take(res.into_body().into_reader(), 8 << 20)), stop)
@@ -599,6 +618,20 @@ pub fn start_server() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_answer_written_where_the_thinking_goes_is_still_the_answer() {
+        let json = r#"{"findings":[]}"#;
+        assert_eq!(super::answer(Some("{}"), Some(json)).as_deref(), Some("{}"));
+        assert_eq!(super::answer(Some(" \n"), Some(json)).as_deref(), Some(json));
+        assert_eq!(super::answer(None, Some(json)).as_deref(), Some(json));
+        // Thinking in prose, or cut off, is never an answer.
+        assert_eq!(super::answer(Some(""), Some("The password is on line 1")).as_deref(), Some(""));
+        assert_eq!(super::answer(Some(""), Some(r#"{"findings":["#)).as_deref(), Some(""));
+        assert_eq!(super::answer(None, None), None);
+        let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"{\\\"findings\\\":\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"[]}\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n";
+        assert_eq!(super::read_stream(std::io::Cursor::new(sse.to_owned()), &|| false).unwrap(), (json.to_owned(), "stop".to_owned()));
+    }
+
     #[test]
     fn each_model_gets_the_nearest_thinking_level_it_allows() {
         let o = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
