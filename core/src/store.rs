@@ -359,10 +359,12 @@ impl Store {
     }
 
     /// Next shot awaiting a description: (shot, text body). `taken`: ones somebody is already describing.
+    // AIDEV-NOTE: oldest taken first, here and in next_shallow/next_stale (owner's choice, 2026-12-01). Not by id: a
+    // AIDEV-NOTE: picture that waited for the model gets its row late.
     pub fn next_pending(&self, taken: &[i64]) -> Res<Option<(Shot, String)>> {
         let not = taken.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
         self.db
-            .query_row(&format!("SELECT {COLS}, s.lines FROM shots s WHERE indexed=0 AND attempts<3 AND id NOT IN ({not}) ORDER BY id DESC LIMIT 1"), [], |r| {
+            .query_row(&format!("SELECT {COLS}, s.lines FROM shots s WHERE indexed=0 AND attempts<3 AND id NOT IN ({not}) ORDER BY taken_at, id LIMIT 1"), [], |r| {
                 let lines: Vec<IndexedLine> = serde_json::from_str(&r.get::<_, String>(LINES_COL)?).unwrap_or_default();
                 Ok((row_to_shot(&self.root, r)?, lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n")))
             })
@@ -384,10 +386,10 @@ impl Store {
         Ok(())
     }
 
-    /// The newest described picture the idle pass hasn't been over: (shot, text body).
+    /// The oldest described picture the idle pass hasn't been over: (shot, text body).
     pub fn next_shallow(&self) -> Res<Option<(Shot, String)>> {
         self.db
-            .query_row(&format!("SELECT {COLS},s.lines FROM shots s WHERE indexed=1 AND COALESCE(deep,0)=0 ORDER BY taken_at DESC LIMIT 1"), [], |r| {
+            .query_row(&format!("SELECT {COLS},s.lines FROM shots s WHERE indexed=1 AND COALESCE(deep,0)=0 ORDER BY taken_at, id LIMIT 1"), [], |r| {
                 let lines: Vec<IndexedLine> = serde_json::from_str(&r.get::<_, String>(LINES_COL)?).unwrap_or_default();
                 Ok((row_to_shot(&self.root, r)?, lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")))
             })
@@ -429,7 +431,7 @@ impl Store {
     /// A described picture whose vector another model made: (shot, text body).
     pub fn next_stale(&self, model: &str) -> Res<Option<(Shot, String)>> {
         self.db
-            .query_row(&format!("SELECT {COLS}, s.lines FROM shots s WHERE {} ORDER BY id DESC LIMIT 1", Self::STALE), [crate::lm::FIRST_EMBED_MODEL, model], |r| {
+            .query_row(&format!("SELECT {COLS}, s.lines FROM shots s WHERE {} ORDER BY taken_at, id LIMIT 1", Self::STALE), [crate::lm::FIRST_EMBED_MODEL, model], |r| {
                 let lines: Vec<IndexedLine> = serde_json::from_str(&r.get::<_, String>(LINES_COL)?).unwrap_or_default();
                 Ok((row_to_shot(&self.root, r)?, lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n")))
             })
@@ -898,6 +900,23 @@ mod tests {
         assert_eq!(s.expired(now, 0, 250).unwrap(), vec![ids[1]]);
         assert_eq!(s.expired(now, 0, 150).unwrap(), vec![ids[1], ids[2]]);
         assert_eq!(s.expired(now, 0, 0).unwrap(), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn the_oldest_picture_is_worked_on_first() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path()).unwrap();
+        // Saved out of order, as pictures that waited for the model are: the time it was taken decides, not the row.
+        let late = s.insert(&shot(d.path(), 3000, "late", 1)).unwrap();
+        let early = s.insert(&shot(d.path(), 1000, "early", 1)).unwrap();
+        let mid = s.insert(&shot(d.path(), 2000, "mid", 1)).unwrap();
+        assert_eq!(s.next_pending(&[]).unwrap().unwrap().0.id, early);
+        assert_eq!(s.next_pending(&[early]).unwrap().unwrap().0.id, mid);
+        for id in [late, early, mid] {
+            s.finish_index(id, "", "", &[], Some(&[1.0, 0.0]), "m", "viewer").unwrap();
+        }
+        assert_eq!(s.next_shallow().unwrap().unwrap().0.id, early);
+        assert_eq!(s.next_stale("other").unwrap().unwrap().0.id, early);
     }
 
     #[test]

@@ -980,6 +980,12 @@ impl Shared {
         Ok(())
     }
 
+    /// Pictures are waiting sealed that will still be tried: a new one takes its turn after them.
+    fn behind(&self) -> bool {
+        let tries = lock(&self.waiting_tries);
+        waiting::list(&self.root).iter().any(|e| tries.get(&e.path).is_none_or(|n| *n < 6))
+    }
+
     /// Check and save the oldest sealed picture, if the model may be used. True if one was dealt with.
     // AIDEV-NOTE: privacy-critical. Opened in memory only, then through `process` like any frame. It was promised the
     // AIDEV-NOTE: model's check, so while the model can't be reached it stays sealed, whatever `require_ai` says.
@@ -1676,7 +1682,8 @@ fn save_loop(s: Arc<Shared>) {
         let (arrived, mut f) = q.frames.pop_front().expect("queue is non-empty");
         q.in_hand = Some(arrived);
         drop(q);
-        if s.held() {
+        // AIDEV-NOTE: oldest first: while pictures are waiting sealed, a new one goes behind them, not ahead.
+        if s.held() || s.behind() {
             match s.put_aside(arrived, f) {
                 Ok(()) => {
                     lock(&s.queue).in_hand = None;
@@ -2256,6 +2263,26 @@ mod tests {
         e.set_idle(true);
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!((e.stats().unwrap().count, e.status().waiting, e.status().discarded), (0, 1, 0));
+        e.shutdown();
+    }
+
+    #[test]
+    fn a_new_picture_takes_its_turn_behind_the_ones_put_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        let c = Config { lm_url: fake_lm(FOUND, 200), defer_ai: true, ..config(false) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c, h.clone()).unwrap();
+        for i in 0..6 {
+            e.ingest(secretive(1000 + i));
+        }
+        wait(|| e.status().waiting == 6);
+        // The model may be used again, and a picture arrives before the others have had their turn.
+        e.set_idle(true);
+        e.ingest(secretive(5000));
+        wait(|| e.stats().unwrap().count == 7 && e.status().waiting == 0);
+        let mut saved: Vec<(i64, i64)> = e.list(Filter::default(), 20, 0).unwrap().iter().map(|s| (s.id, s.moment.taken_at)).collect();
+        saved.sort();
+        assert_eq!(saved.iter().map(|x| x.1).collect::<Vec<_>>(), [1000, 1001, 1002, 1003, 1004, 1005, 5000]);
         e.shutdown();
     }
 

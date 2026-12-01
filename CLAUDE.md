@@ -109,6 +109,9 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   and saves them one at a time, oldest first. Room on disk: `waitingGB` (default 20) -> `Config.waiting_max_bytes`.
   Live: `AFTERIMAGE_LIVE=1 AFTERIMAGE_DEFER=1 swift run afterimage-checks seed <dir> ../fixtures`.
 
+- Order of work: oldest taken first everywhere (checks, descriptions, idle pass, re-embedding; `Store::next_*` order by
+  `taken_at`). While sealed pictures wait, a new one is sealed behind them (`Shared::behind`) and so needs the model too.
+
 - Several requests at once: `ModelInfo.parallel` is what LM Studio says the loaded model answers at once (`Shared::slots_of`,
   refreshed in `ensure`). The secret check sends that many chunks of one picture together; `describers()` (slots - 1, at most
   `DESCRIBERS`) descriptions run side by side on `describe_loop` threads, and with more than one slot a description no longer
