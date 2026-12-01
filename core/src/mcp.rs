@@ -26,11 +26,16 @@ const MAX_SHOTS: u32 = 2000;
 pub struct Server {
     pub port: u16,
     stop: Arc<AtomicBool>,
+    listening: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
-    pub fn stop(&self) {
+    /// Returns once nothing is listening any more, so the same port can be taken again straight away.
+    pub fn stop(&mut self) {
         self.stop.store(true, SeqCst);
+        if let Some(t) = self.listening.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -57,10 +62,14 @@ pub(crate) fn extra(also: &str) -> Result<Option<Ipv4Addr>, String> {
     }
 }
 
-/// Whether a request names an address we listen on, by its number. A name could be made to mean anything.
-fn host_ok(host: Option<&str>, port: u16, also: Option<Ipv4Addr>) -> bool {
+/// Whether a request names the address it arrived at, by its number. A name could be made to mean anything.
+/// `at`: the other address, when that is the door it came in by; none for this Mac's own.
+fn host_ok(host: Option<&str>, port: u16, at: Option<Ipv4Addr>) -> bool {
     let Some(h) = host else { return false };
-    h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}") || also.is_some_and(|a| h == format!("{a}:{port}"))
+    match at {
+        Some(a) => h == format!("{a}:{port}"),
+        None => h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"),
+    }
 }
 
 pub(crate) fn start(s: Arc<Shared>, port: u16, token: String, utc_offset_secs: i32, also: Option<Ipv4Addr>) -> std::io::Result<Server> {
@@ -78,10 +87,11 @@ pub(crate) fn start(s: Arc<Shared>, port: u16, token: String, utc_offset_secs: i
         doors.push(l);
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (flag, open) = (stop.clone(), Arc::new(AtomicUsize::new(0)));
-    std::thread::Builder::new().name("afterimage-mcp".into()).spawn(move || {
+    // AIDEV-NOTE: counted apart, so strangers on the network holding connections open can't shut out an agent on this Mac.
+    let (flag, near, far) = (stop.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let listening = std::thread::Builder::new().name("afterimage-mcp".into()).spawn(move || {
         while !flag.load(SeqCst) {
-            let Some(c) = doors.iter().find_map(|l| l.accept().ok()).map(|x| x.0) else {
+            let Some((c, at)) = doors.iter().enumerate().find_map(|(i, l)| l.accept().ok().map(|x| (x.0, also.filter(|_| i == 1)))) else {
                 std::thread::sleep(Duration::from_millis(150));
                 continue;
             };
@@ -92,6 +102,7 @@ pub(crate) fn start(s: Arc<Shared>, port: u16, token: String, utc_offset_secs: i
                     self.0.fetch_sub(1, SeqCst);
                 }
             }
+            let open = if at.is_some() { &far } else { &near };
             open.fetch_add(1, SeqCst);
             let slot = Slot(open.clone());
             if open.load(SeqCst) > MAX_CONNECTIONS {
@@ -100,11 +111,11 @@ pub(crate) fn start(s: Arc<Shared>, port: u16, token: String, utc_offset_secs: i
             let (s, token, flag) = (s.clone(), token.clone(), flag.clone());
             let _ = std::thread::Builder::new().name("afterimage-mcp-request".into()).spawn(move || {
                 let _slot = slot;
-                let _ = serve(c, &s, port, also, &token, utc_offset_secs, &flag);
+                let _ = serve(c, &s, port, at, &token, utc_offset_secs, &flag);
             });
         }
     })?;
-    Ok(Server { port, stop })
+    Ok(Server { port, stop, listening: Some(listening) })
 }
 
 fn reply(c: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
@@ -116,7 +127,7 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn serve(mut c: TcpStream, s: &Shared, port: u16, also: Option<Ipv4Addr>, token: &str, off: i32, stopped: &AtomicBool) -> std::io::Result<()> {
+fn serve(mut c: TcpStream, s: &Shared, port: u16, at: Option<Ipv4Addr>, token: &str, off: i32, stopped: &AtomicBool) -> std::io::Result<()> {
     c.set_nonblocking(false)?;
     c.set_read_timeout(Some(Duration::from_secs(5)))?;
     c.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -142,7 +153,7 @@ fn serve(mut c: TcpStream, s: &Shared, port: u16, also: Option<Ipv4Addr>, token:
     // Judged on the headers alone. Whoever is refused is heard out only a little (so they see the refusal and not a
     // broken connection); nobody gets to make us hold megabytes before proving who they are.
     let given = header("authorization").and_then(|a| a.strip_prefix("Bearer ").map(str::to_owned)).unwrap_or_default();
-    let refusal = if header("origin").is_some() || !host_ok(header("host").as_deref(), port, also) {
+    let refusal = if header("origin").is_some() || !host_ok(header("host").as_deref(), port, at) {
         // A browser always says where a cross-site request comes from. No agent does.
         Some(("403 Forbidden", r#"{"error":"not allowed"}"#))
     } else if !same(&given, token) {
@@ -502,14 +513,14 @@ mod tests {
     }
 
     #[test]
-    fn a_request_must_name_an_address_we_listen_on() {
-        let also = Some("100.72.164.86".parse().unwrap());
-        for (host, extra, ok) in [("127.0.0.1:4319", None, true), ("localhost:4319", None, true), ("100.72.164.86:4319", None, false), ("100.72.164.86:4319", also, true),
-                                  ("127.0.0.1:4319", also, true), ("100.72.164.87:4319", also, false), ("100.72.164.86:80", also, false), ("100.72.164.86", also, false),
-                                  ("my-mac.tailnet.ts.net:4319", also, false), ("evil.example", also, false)] {
-            assert_eq!(host_ok(Some(host), 4319, extra), ok, "{host} {extra:?}");
+    fn a_request_must_name_the_address_it_came_in_by() {
+        let there = Some("100.72.164.86".parse().unwrap());
+        for (host, at, ok) in [("127.0.0.1:4319", None, true), ("localhost:4319", None, true), ("100.72.164.86:4319", None, false), ("100.72.164.86:4319", there, true),
+                               ("127.0.0.1:4319", there, false), ("localhost:4319", there, false), ("100.72.164.87:4319", there, false), ("100.72.164.86:80", there, false),
+                               ("100.72.164.86", there, false), ("my-mac.tailnet.ts.net:4319", there, false), ("evil.example", there, false), ("LOCALHOST:4319", None, false)] {
+            assert_eq!(host_ok(Some(host), 4319, at), ok, "{host} {at:?}");
         }
-        assert!(!host_ok(None, 4319, also));
+        assert!(!host_ok(None, 4319, there));
     }
 
     fn shot(id: i64, at: i64, bundle: &str, title: &str, key: &str, front: bool) -> Shot {

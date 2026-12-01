@@ -308,7 +308,7 @@ private struct IntelligenceSettings: View {
                                 }
                             }
                         }
-                        Text("One of this Mac’s own addresses on your network, such as its Tailscale address (100.x.x.x) or 192.168.x.x. Agents on other computers can then connect with the token. The connection isn’t encrypted by Afterimage: over Tailscale it is protected, on ordinary Wi-Fi others on the network could read it. Public addresses are refused.").font(.callout).foregroundStyle(.secondary)
+                        Text("One of this Mac’s own addresses on your network, such as its Tailscale address (100.x.x.x) or 192.168.x.x. Agents on other computers can then connect with the token. The connection isn’t encrypted by Afterimage: over Tailscale it is protected, on ordinary Wi-Fi others on the network could read it, and that includes any other network that gives this Mac the same address. Public addresses are refused.").font(.callout).foregroundStyle(.secondary)
                         Text("An agent can search and read everything saved here, pictures included, and can’t change or delete anything. Secrets are already hidden, but if the agent runs in the cloud, what it reads leaves this Mac.").font(.callout).foregroundStyle(.secondary)
                     }
                 }

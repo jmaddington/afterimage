@@ -594,9 +594,9 @@ impl Engine {
     /// `also`: one more address of this Mac to listen on, on the person's own network; empty for this Mac alone.
     pub fn mcp_start(&self, port: u16, token: String, utc_offset_secs: i32, also: String) -> Result<u16, EngineError> {
         let fail = |e: String| EngineError::Failed(format!("The agent connection couldn't start: {e}"));
-        let also = mcp::extra(&also).map_err(fail)?;
-        // The old one first: its port may be the one wanted.
+        // The old one first, whatever comes of this: its port may be the one wanted, and a refusal mustn't leave it running.
         *lock(&self.s.mcp) = None;
+        let also = mcp::extra(&also).map_err(fail)?;
         let server = mcp::start(self.s.clone(), port, token, utc_offset_secs, also).map_err(|e| match (e.kind(), also) {
             (std::io::ErrorKind::AddrNotAvailable, Some(a)) => fail(format!("{a} isn't an address of this Mac right now")),
             _ => fail(e.to_string()),
@@ -3200,27 +3200,43 @@ mod tests {
 
     #[test]
     fn an_agent_on_another_address_is_held_to_the_same_rules() {
-        let (_d, e, a) = library();
+        let (_d, e, _a) = library();
         e.mcp_stop();
         let ok = [("authorization", "Bearer test-token-0123456789abcdefghij")];
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        assert!(e.mcp_start(0, TOKEN.into(), 0, "8.8.8.8".into()).is_err());
-        assert!(e.mcp_start(0, TOKEN.into(), 0, "0.0.0.0".into()).is_err());
-        // Refused outright, not quietly started on this Mac alone.
-        assert!(ureq::post(&a.0).send(ping).is_err());
-        let Some(own) = own_address() else { return };
-        let port = e.mcp_start(0, TOKEN.into(), 0, own.to_string()).unwrap();
-        let (there, here) = (Agent(format!("http://{own}:{port}/mcp")), Agent(format!("http://127.0.0.1:{port}/mcp")));
+        // A free port to come back to, so "the same port again" means something.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, String::new()).unwrap(), port);
+        let here = Agent(format!("http://127.0.0.1:{port}/mcp"));
+        assert_eq!(here.post(ping, &ok).0, 200);
+        // A refused address stops what was running; it doesn't quietly carry on, here or anywhere.
+        for bad in ["8.8.8.8", "0.0.0.0"] {
+            assert!(e.mcp_start(port, TOKEN.into(), 0, bad.into()).is_err());
+            assert!(lock(&e.s.mcp).is_none());
+            assert!(ureq::post(&here.0).send(ping).is_err());
+        }
+        // Changing a setting starts it again on the same port at once.
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, String::new()).unwrap(), port);
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, String::new()).unwrap(), port);
+        assert_eq!(here.post(ping, &ok).0, 200);
+        let Some(own) = own_address() else {
+            eprintln!("no private address on this machine: the second listener went untested");
+            return;
+        };
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, own.to_string()).unwrap(), port);
+        let there = Agent(format!("http://{own}:{port}/mcp"));
         assert_eq!(there.post(ping, &ok).0, 200);
         assert_eq!(here.post(ping, &ok).0, 200);
         assert_eq!(there.post(ping, &[]).0, 401);
         assert_eq!(there.post(ping, &[ok[0], ("origin", "https://evil.example")]).0, 403);
         assert_eq!(there.post(ping, &[ok[0], ("host", "evil.example")]).0, 403);
-        // Back to this Mac only: the other door is shut.
-        e.mcp_stop();
-        let port = e.mcp_start(0, TOKEN.into(), 0, String::new()).unwrap();
-        assert_eq!(Agent(format!("http://127.0.0.1:{port}/mcp")).post(ping, &ok).0, 200);
-        assert!(ureq::post(format!("http://{own}:{port}/mcp")).header("authorization", ok[0].1).send(ping).is_err());
+        // Each door answers to its own name only.
+        assert_eq!(there.post(ping, &[ok[0], ("host", &format!("127.0.0.1:{port}"))]).0, 403);
+        assert_eq!(here.post(ping, &[ok[0], ("host", &format!("{own}:{port}"))]).0, 403);
+        // Back to this Mac only, same port: the other door is shut.
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, String::new()).unwrap(), port);
+        assert_eq!(here.post(ping, &ok).0, 200);
+        assert!(ureq::post(&there.0).header("authorization", ok[0].1).send(ping).is_err());
     }
 
     #[test]
