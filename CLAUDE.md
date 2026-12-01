@@ -114,6 +114,10 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   `DESCRIBERS`) descriptions run side by side on `describe_loop` threads, and with more than one slot a description no longer
   gives way to a check. One slot: everything as before, one request at a time.
 
+- Timings (developer mode): `Shared::timed` notes how long each step took (`timings` table: op, ms, model, host, effort, pixels,
+  lines, requests, slots; never anything from the screen). `Engine::timing_summary` / `timings_csv`; the developer window's
+  Timings view. Removed by Forget and when developer mode goes off; kept 30 days.
+
 ## Conventions & Patterns
 
 - Privacy is the product: when unsure, don't capture. A new signal may only add hiding, never remove it.

@@ -113,6 +113,57 @@ pub struct Shot {
     pub detail_model: String,
 }
 
+/// How long one step took, in developer mode. Numbers and names only: never anything that was on the screen.
+// AIDEV-NOTE: privacy-critical. No title, no text, no picture id. Removed by Forget, and with developer mode.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Timing {
+    /// Milliseconds since 1970, when the step ended.
+    pub at: i64,
+    /// "check", "save", "describe", "describe-full", "embed", "second-pass", "seal", "open", "waited".
+    pub op: String,
+    pub ms: u64,
+    pub ok: bool,
+    /// The model asked. Empty for steps that ask none.
+    pub model: String,
+    /// Where LM Studio is, as host:port. Empty for steps that ask no model.
+    pub host: String,
+    /// The thinking level wanted.
+    pub effort: String,
+    /// Width times height of the screenshot.
+    pub pixels: u64,
+    /// Lines of text in it.
+    pub lines: u32,
+    /// Requests the step made.
+    pub requests: u32,
+    /// How many requests the model answered at once at the time.
+    pub slots: u32,
+}
+
+/// Steps of one kind, done with the same model, host, thinking level and size of screenshot.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct TimingGroup {
+    pub op: String,
+    pub model: String,
+    pub host: String,
+    pub effort: String,
+    /// "under 2 MP", "2 to 6 MP", "6 to 12 MP", "over 12 MP".
+    pub size: String,
+    pub count: u64,
+    pub failed: u64,
+    pub median_ms: u64,
+    pub p90_ms: u64,
+    pub max_ms: u64,
+}
+
+fn size_of(pixels: u64) -> &'static str {
+    match pixels {
+        0..2_000_000 => "under 2 MP",
+        2_000_000..6_000_000 => "2 to 6 MP",
+        6_000_000..12_000_000 => "6 to 12 MP",
+        _ => "over 12 MP",
+    }
+}
+
 #[derive(Debug, Clone, Default, uniffi::Record)]
 pub struct Filter {
     pub text: String,
@@ -262,6 +313,10 @@ impl Store {
                kind TEXT NOT NULL, model TEXT NOT NULL, ms INTEGER NOT NULL, ok INTEGER NOT NULL, note TEXT NOT NULL,
                request TEXT NOT NULL, response TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS dev_shot ON dev(shot_id);
+             CREATE TABLE IF NOT EXISTS timings(
+               id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, op TEXT NOT NULL, ms INTEGER NOT NULL, ok INTEGER NOT NULL,
+               model TEXT NOT NULL, host TEXT NOT NULL, effort TEXT NOT NULL, pixels INTEGER NOT NULL, lines INTEGER NOT NULL,
+               requests INTEGER NOT NULL, slots INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS activity(
                id INTEGER PRIMARY KEY AUTOINCREMENT, start INTEGER NOT NULL, end INTEGER NOT NULL, app TEXT NOT NULL, bundle_id TEXT NOT NULL,
                title TEXT NOT NULL, url TEXT NOT NULL, private_time INTEGER NOT NULL, others TEXT NOT NULL);
@@ -597,6 +652,46 @@ impl Store {
         }
         Ok(())
     }
+    pub fn timing_add(&self, rows: &[Timing]) -> Res<()> {
+        let mut st = self.db.prepare("INSERT INTO timings(at,op,ms,ok,model,host,effort,pixels,lines,requests,slots) VALUES(?,?,?,?,?,?,?,?,?,?,?)")?;
+        for t in rows {
+            st.execute(params![t.at, t.op, t.ms as i64, t.ok, t.model, t.host, t.effort, t.pixels as i64, t.lines, t.requests, t.slots])?;
+        }
+        Ok(())
+    }
+    /// Newest first.
+    pub fn timing_list(&self, limit: u32) -> Res<Vec<Timing>> {
+        let mut st = self.db.prepare("SELECT at,op,ms,ok,model,host,effort,pixels,lines,requests,slots FROM timings ORDER BY id DESC LIMIT ?")?;
+        st.query_map([limit], |r| {
+            Ok(Timing { at: r.get(0)?, op: r.get(1)?, ms: r.get::<_, i64>(2)? as u64, ok: r.get(3)?, model: r.get(4)?, host: r.get(5)?, effort: r.get(6)?, pixels: r.get::<_, i64>(7)? as u64, lines: r.get(8)?, requests: r.get(9)?, slots: r.get(10)? })
+        })?
+        .collect()
+    }
+    pub fn timing_summary(&self) -> Res<Vec<TimingGroup>> {
+        let mut groups: std::collections::BTreeMap<(String, String, String, String, &'static str), Vec<(u64, bool)>> = Default::default();
+        for t in self.timing_list(200_000)? {
+            groups.entry((t.op, t.model, t.host, t.effort, size_of(t.pixels))).or_default().push((t.ms, t.ok));
+        }
+        Ok(groups
+            .into_iter()
+            .map(|((op, model, host, effort, size), mut v)| {
+                v.sort();
+                // Nearest rank: the value at or above that share of them.
+                let at = |share: f64| v[((v.len() as f64 * share).ceil() as usize).clamp(1, v.len()) - 1].0;
+                TimingGroup { op, model, host, effort, size: size.into(), count: v.len() as u64, failed: v.iter().filter(|x| !x.1).count() as u64, median_ms: at(0.5), p90_ms: at(0.9), max_ms: at(1.0) }
+            })
+            .collect())
+    }
+    pub fn timing_forget(&self, from: i64, to: i64) -> Res<()> {
+        self.db.execute("DELETE FROM timings WHERE at>=? AND at<?", [from, to]).map(|_| ())
+    }
+    pub fn timing_clear(&self) -> Res<()> {
+        self.db.execute("DELETE FROM timings", []).map(|_| ())
+    }
+    pub fn timing_trim(&self, now_ms: i64, days: i64, most: i64) -> Res<()> {
+        self.db.execute("DELETE FROM timings WHERE at<? OR id NOT IN (SELECT id FROM timings ORDER BY id DESC LIMIT ?)", [now_ms - days * 86_400_000, most]).map(|_| ())
+    }
+
     pub fn dev_forget(&self, from: i64, to: i64) -> Res<()> {
         self.dev_delete("DELETE FROM dev WHERE at>=? AND at<?", [from, to])
     }
@@ -672,6 +767,32 @@ mod erased {
 
 pub fn region(kind: SecretKind, rect: Rect, why: &str) -> Region {
     Region { kind: kind.as_str().into(), rect, why: why.into() }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn timings_are_summed_up_by_what_was_done_with_what() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path()).unwrap();
+        let t = |at: i64, op: &str, ms: u64, ok: bool, model: &str, pixels: u64| Timing { at, op: op.into(), ms, ok, model: model.into(), host: "h:1".into(), effort: "off".into(), pixels, lines: 5, requests: 1, slots: 4 };
+        let mut rows: Vec<Timing> = (1..=10).map(|i| t(i, "check", i as u64 * 100, i != 3, "a", 1_000_000)).collect();
+        rows.push(t(11, "check", 50, true, "b", 1_000_000));
+        rows.push(t(12, "check", 70, true, "a", 9_000_000));
+        s.timing_add(&rows).unwrap();
+        let g = s.timing_summary().unwrap();
+        assert_eq!(g.len(), 3);
+        let a = g.iter().find(|g| g.model == "a" && g.size == "under 2 MP").unwrap();
+        assert_eq!((a.count, a.failed, a.median_ms, a.p90_ms, a.max_ms), (10, 1, 500, 900, 1000));
+        assert_eq!(g.iter().find(|g| g.model == "a" && g.size != "under 2 MP").unwrap().size, "6 to 12 MP");
+        assert_eq!(s.timing_list(2).unwrap().iter().map(|x| x.at).collect::<Vec<_>>(), [12, 11]);
+        s.timing_forget(1, 11).unwrap();
+        assert_eq!(s.timing_list(100).unwrap().len(), 2);
+        s.timing_trim(13 + 86_400_000, 1, 100).unwrap();
+        assert!(s.timing_list(100).unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]
