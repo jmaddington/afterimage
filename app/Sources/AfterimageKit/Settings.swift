@@ -47,6 +47,8 @@ import Observation
     /// Let an AI agent on this Mac read the library. Only honoured in developer mode.
     public var agentAccess: Bool { didSet { save("agentAccess", agentAccess) } }
     public var agentPort: Int { didSet { save("agentPort", agentPort) } }
+    /// One more address of this Mac for agents on the person's own network to reach; empty is this Mac alone.
+    public var agentAddress: String { didSet { save("agentAddress", agentAddress) } }
     /// Made the first time access is switched on; changing it cuts off whoever had the old one.
     public var agentToken: String { didSet { save("agentToken", agentToken) } }
     public var developer: Bool { didSet { save("developer", developer) } }
@@ -100,6 +102,7 @@ import Observation
         keepGB = get("keepGB", 20)
         agentAccess = get("agentAccess", false)
         agentPort = get("agentPort", 4319)
+        agentAddress = get("agentAddress", "")
         agentToken = get("agentToken", "")
         developer = get("developer", false)
         describeDetail = get("describeDetail", "brief")
@@ -141,13 +144,14 @@ import Observation
     }
 
     /// Settings for an MCP client that takes JSON (Claude Desktop, Cursor and others).
-    public nonisolated static func agentConfig(port: Int, token: String) -> String {
+    /// `host`: 127.0.0.1 for an app on this Mac; the other address for one elsewhere on the person's network.
+    public nonisolated static func agentConfig(host: String = "127.0.0.1", port: Int, token: String) -> String {
         """
         {
           "mcpServers": {
             "afterimage": {
               "type": "http",
-              "url": "http://127.0.0.1:\(port)/mcp",
+              "url": "http://\(host):\(port)/mcp",
               "headers": { "Authorization": "Bearer \(token)" }
             }
           }

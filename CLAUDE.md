@@ -118,6 +118,10 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   lines, requests, slots; never anything from the screen). `Engine::timing_summary` / `timings_csv`; the developer window's
   Timings view. Removed by Forget and when developer mode goes off; kept 30 days.
 
+- Agent access (`core/src/mcp.rs`, developer mode): read-only MCP over http on 127.0.0.1, bearer token, Origin and unknown Host
+  refused. `agentAddress` ("Also listen on") adds ONE private or 100.64/10 IPv4 address of this Mac (`mcp::extra`); never 0.0.0.0,
+  a public address or a name. The app retries every 30 s while that address isn't up.
+
 ## Conventions & Patterns
 
 - Privacy is the product: when unsure, don't capture. A new signal may only add hiding, never remove it.

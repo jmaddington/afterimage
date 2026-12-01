@@ -589,10 +589,18 @@ impl Engine {
         self.s.activity(from, to)
     }
 
-    /// Let an AI agent on this Mac read the library (never change it). Returns the port in use.
+    /// Let an AI agent read the library (never change it). Returns the port in use.
     /// `utc_offset_secs`: this Mac's time zone, so times are given as the person's clock shows them.
-    pub fn mcp_start(&self, port: u16, token: String, utc_offset_secs: i32) -> Result<u16, EngineError> {
-        let server = mcp::start(self.s.clone(), port, token, utc_offset_secs).map_err(|e| EngineError::Failed(format!("The agent connection couldn't start: {e}")))?;
+    /// `also`: one more address of this Mac to listen on, on the person's own network; empty for this Mac alone.
+    pub fn mcp_start(&self, port: u16, token: String, utc_offset_secs: i32, also: String) -> Result<u16, EngineError> {
+        let fail = |e: String| EngineError::Failed(format!("The agent connection couldn't start: {e}"));
+        // The old one first, whatever comes of this: its port may be the one wanted, and a refusal mustn't leave it running.
+        *lock(&self.s.mcp) = None;
+        let also = mcp::extra(&also).map_err(fail)?;
+        let server = mcp::start(self.s.clone(), port, token, utc_offset_secs, also).map_err(|e| match (e.kind(), also) {
+            (std::io::ErrorKind::AddrNotAvailable, Some(a)) => fail(format!("{a} isn't an address of this Mac right now")),
+            _ => fail(e.to_string()),
+        })?;
         let port = server.port;
         *lock(&self.s.mcp) = Some(server);
         Ok(port)
@@ -3176,8 +3184,59 @@ mod tests {
             e.ingest(f);
             wait(|| e.stats().unwrap().count == i as u64 + 1);
         }
-        let port = e.mcp_start(0, TOKEN.into(), -5 * 3600).unwrap();
+        let port = e.mcp_start(0, TOKEN.into(), -5 * 3600, String::new()).unwrap();
         (d, e, Agent(format!("http://127.0.0.1:{port}/mcp")))
+    }
+
+    /// An address of this machine on a private network, if it has one.
+    fn own_address() -> Option<std::net::Ipv4Addr> {
+        let u = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        u.connect("192.0.2.1:9").ok()?;
+        match u.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(a) if a.is_private() || (a.octets()[0] == 100 && (64..128).contains(&a.octets()[1])) => Some(a),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_agent_on_another_address_is_held_to_the_same_rules() {
+        let (_d, e, _a) = library();
+        e.mcp_stop();
+        let ok = [("authorization", "Bearer test-token-0123456789abcdefghij")];
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        // A free port to come back to, so "the same port again" means something.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, String::new()).unwrap(), port);
+        let here = Agent(format!("http://127.0.0.1:{port}/mcp"));
+        assert_eq!(here.post(ping, &ok).0, 200);
+        // A refused address stops what was running; it doesn't quietly carry on, here or anywhere.
+        for bad in ["8.8.8.8", "0.0.0.0"] {
+            assert!(e.mcp_start(port, TOKEN.into(), 0, bad.into()).is_err());
+            assert!(lock(&e.s.mcp).is_none());
+            assert!(ureq::post(&here.0).send(ping).is_err());
+        }
+        // Changing a setting starts it again on the same port at once.
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, String::new()).unwrap(), port);
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, String::new()).unwrap(), port);
+        assert_eq!(here.post(ping, &ok).0, 200);
+        let Some(own) = own_address() else {
+            eprintln!("no private address on this machine: the second listener went untested");
+            return;
+        };
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, own.to_string()).unwrap(), port);
+        let there = Agent(format!("http://{own}:{port}/mcp"));
+        assert_eq!(there.post(ping, &ok).0, 200);
+        assert_eq!(here.post(ping, &ok).0, 200);
+        assert_eq!(there.post(ping, &[]).0, 401);
+        assert_eq!(there.post(ping, &[ok[0], ("origin", "https://evil.example")]).0, 403);
+        assert_eq!(there.post(ping, &[ok[0], ("host", "evil.example")]).0, 403);
+        // Each door answers to its own name only.
+        assert_eq!(there.post(ping, &[ok[0], ("host", &format!("127.0.0.1:{port}"))]).0, 403);
+        assert_eq!(here.post(ping, &[ok[0], ("host", &format!("{own}:{port}"))]).0, 403);
+        // Back to this Mac only, same port: the other door is shut.
+        assert_eq!(e.mcp_start(port, TOKEN.into(), 0, String::new()).unwrap(), port);
+        assert_eq!(here.post(ping, &ok).0, 200);
+        assert!(ureq::post(&there.0).header("authorization", ok[0].1).send(ping).is_err());
     }
 
     #[test]
@@ -3208,7 +3267,7 @@ mod tests {
         assert_eq!(get.status().as_u16(), 405);
         // A notification wants no answer; a short token is refused outright.
         assert_eq!(a.post(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, &ok).0, 202);
-        assert!(e.mcp_start(0, "short".into(), 0).is_err());
+        assert!(e.mcp_start(0, "short".into(), 0, String::new()).is_err());
         // Switched off, it's gone.
         e.mcp_stop();
         std::thread::sleep(Duration::from_millis(400));

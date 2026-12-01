@@ -147,6 +147,7 @@ private struct PrivacySettings: View {
 private struct IntelligenceSettings: View {
     /// What is being typed into Computer. It becomes the setting only when committed.
     @State private var hostDraft = ""
+    @State private var agentDraft = ""
     @Environment(AppModel.self) private var model
     @Environment(AppSettings.self) private var settings
     @Environment(\.openWindow) private var openWindow
@@ -274,6 +275,17 @@ private struct IntelligenceSettings: View {
                                 }.help("Contains the token. Paste it only into the app’s own settings.")
                             }
                             LabeledContent("Address", value: "http://127.0.0.1:\(port)/mcp")
+                            if !settings.agentAddress.isEmpty {
+                                LabeledContent("From another computer", value: "http://\(settings.agentAddress):\(port)/mcp")
+                                LabeledContent("Connect an app there") {
+                                    Button("Copy Its Settings") {
+                                        let board = NSPasteboard.general
+                                        board.prepareForNewContents(with: .currentHostOnly)
+                                        board.setString(AppSettings.agentConfig(host: settings.agentAddress, port: port, token: settings.agentToken), forType: .string)
+                                        board.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+                                    }.help("Contains the token. Take it to the other computer yourself; it isn’t shared through the clipboard.")
+                                }
+                            }
                             DisclosureGroup("How to connect") {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("**Claude Code**\n1. Click Copy Command, paste it into Terminal and press Return.\n2. Start `claude` and type `/mcp`. “afterimage” should say connected.\n3. Ask something like “Use afterimage to tell me what I worked on today.”")
@@ -286,6 +298,17 @@ private struct IntelligenceSettings: View {
                         } else {
                             Text(model.agentProblem ?? "Starting…").foregroundStyle(.secondary)
                         }
+                        // AIDEV-NOTE: privacy-critical. Used only once committed: a half-typed address is a different network.
+                        LabeledContent("Also listen on") {
+                            HStack {
+                                TextField("This Mac only", text: $agentDraft).labelsHidden().frame(width: 200).autocorrectionDisabled()
+                                    .onSubmit { settings.agentAddress = agentDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                if agentDraft.trimmingCharacters(in: .whitespacesAndNewlines) != settings.agentAddress {
+                                    Button("Use") { settings.agentAddress = agentDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                }
+                            }
+                        }
+                        Text("One of this Mac’s own addresses on your network, such as its Tailscale address (100.x.x.x) or 192.168.x.x. Agents on other computers can then connect with the token. The connection isn’t encrypted by Afterimage: over Tailscale it is protected, on ordinary Wi-Fi others on the network could read it, and that includes any other network that gives this Mac the same address. Public addresses are refused.").font(.callout).foregroundStyle(.secondary)
                         Text("An agent can search and read everything saved here, pictures included, and can’t change or delete anything. Secrets are already hidden, but if the agent runs in the cloud, what it reads leaves this Mac.").font(.callout).foregroundStyle(.secondary)
                     }
                 }
@@ -300,7 +323,7 @@ private struct IntelligenceSettings: View {
         .onChange(of: settings.model) { Task { await model.probe() } }
         .onChange(of: settings.port) { Task { await model.probe() } }
         .onChange(of: settings.lmHost) { Task { await model.probe() } }
-        .onAppear { hostDraft = settings.lmHost }
+        .onAppear { hostDraft = settings.lmHost; agentDraft = settings.agentAddress }
     }
 }
 

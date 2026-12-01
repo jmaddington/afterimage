@@ -141,6 +141,7 @@ extension Shot {
     private(set) var agentProblem: String?
     /// What is running now, and the queue of changes to it. One at a time, in order.
     private var agentApplied: String?
+    private var agentRetry: Task<Void, Never>?
     private var agentChange: Task<Void, Never>?
     /// Holds the token for the copy-and-paste command; readable by this user only.
     var agentTokenFile: String { library.appending(path: "agent-token").path }
@@ -154,8 +155,8 @@ extension Shot {
             await before?.value
             let on = settings.developer && settings.agentAccess
             if on && settings.agentToken.isEmpty { settings.newAgentToken() }
-            let (port, token, zone) = (settings.agentPort, settings.agentToken, TimeZone.current.secondsFromGMT())
-            let want = on ? "\(port)|\(token)" : nil
+            let (port, token, zone, also) = (settings.agentPort, settings.agentToken, TimeZone.current.secondsFromGMT(), settings.agentAddress)
+            let want = on ? "\(port)|\(token)|\(also)" : nil
             guard want != agentApplied else { return }
             let file = agentTokenFile
             let r: Result<Int?, Error> = await Task.detached { [engine] in
@@ -163,7 +164,7 @@ extension Shot {
                 try? FileManager.default.removeItem(atPath: file)
                 guard on else { return .success(nil) }
                 return Result {
-                    let p = Int(try engine.mcpStart(port: UInt16(clamping: port), token: token, utcOffsetSecs: Int32(zone)))
+                    let p = Int(try engine.mcpStart(port: UInt16(clamping: port), token: token, utcOffsetSecs: Int32(zone), also: also))
                     FileManager.default.createFile(atPath: file, contents: Data(token.utf8), attributes: [.posixPermissions: 0o600])
                     return p
                 }
@@ -171,7 +172,14 @@ extension Shot {
             agentApplied = want
             switch r {
             case .success(let p): (agentPort, agentProblem) = (p, nil)
-            case .failure(let e): (agentPort, agentProblem, agentApplied) = (nil, e.localizedDescription, nil)
+            case .failure(let e):
+                (agentPort, agentProblem, agentApplied) = (nil, e.localizedDescription, nil)
+                // The other address may not be up yet (a VPN still connecting after login): tried again shortly.
+                agentRetry?.cancel()
+                agentRetry = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(30))
+                    if !Task.isCancelled { self?.applyAgentAccess() }
+                }
             }
         }
     }

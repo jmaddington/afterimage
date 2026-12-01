@@ -115,7 +115,11 @@ Copy Command gives a line to paste into a terminal to connect Claude Code. The s
 
 - is read-only: an agent can list a timeline of a day, see which window was in front and for how long, search by words or meaning, and read a saved picture and its
   text, and cannot change or delete anything;
-- is local: it listens on a loopback address and refuses requests that come from a web page;
+- is local unless you say otherwise: it listens on a loopback address and refuses requests that come from a web page.
+  "Also listen on" adds one more of this Mac's own addresses on your network (a Tailscale address, say), so an agent
+  on another of your computers can connect. Public addresses and "every address" are refused. That connection is not
+  encrypted by Afterimage: the token and what the agent reads cross your network in the clear unless the network
+  encrypts it (Tailscale does);
 - requires a token on every request, which you can replace to cut off an agent.
 
 An agent only sees what is already saved, with secrets already hidden. But if the agent runs in the cloud, what it

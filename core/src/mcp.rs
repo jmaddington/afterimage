@@ -2,6 +2,8 @@
 //!
 //! AIDEV-NOTE: privacy-critical. Loopback only, a bearer token on every request, and nothing a web page can reach:
 //! AIDEV-NOTE: any request carrying an Origin, or a Host that isn't this address, is refused (DNS rebinding, CSRF).
+//! AIDEV-NOTE: The person may name ONE more address of this Mac on their own network (`extra`); never a public one,
+//! AIDEV-NOTE: never every address at once. The same rules hold there. It is plain http: the token crosses that network.
 //! AIDEV-NOTE: Tools only read what is already saved, which is already redacted. No tool deletes or changes anything.
 
 use crate::store::{Filter, Shot};
@@ -24,11 +26,16 @@ const MAX_SHOTS: u32 = 2000;
 pub struct Server {
     pub port: u16,
     stop: Arc<AtomicBool>,
+    listening: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
-    pub fn stop(&self) {
+    /// Returns once nothing is listening any more, so the same port can be taken again straight away.
+    pub fn stop(&mut self) {
         self.stop.store(true, SeqCst);
+        if let Some(t) = self.listening.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -38,18 +45,53 @@ impl Drop for Server {
     }
 }
 
-pub(crate) fn start(s: Arc<Shared>, port: u16, token: String, utc_offset_secs: i32) -> std::io::Result<Server> {
+/// The other address to listen on, if the person named one. Loopback is always listened on and needs no naming.
+/// AIDEV-NOTE: privacy-critical. A plain IPv4 address in the private or overlay (100.64/10) ranges, nothing else: not
+/// AIDEV-NOTE: 0.0.0.0, not a public address, not a name. Whether it belongs to this Mac is for `bind` to say.
+pub(crate) fn extra(also: &str) -> Result<Option<Ipv4Addr>, String> {
+    let also = also.trim();
+    if also.is_empty() || also == "127.0.0.1" {
+        return Ok(None);
+    }
+    let a: Ipv4Addr = also.parse().map_err(|_| format!("“{also}” isn’t an address like 192.168.1.20"))?;
+    let o = a.octets();
+    if a.is_private() || (o[0] == 100 && (64..128).contains(&o[1])) {
+        Ok(Some(a))
+    } else {
+        Err(format!("{a} isn’t an address on your own network"))
+    }
+}
+
+/// Whether a request names the address it arrived at, by its number. A name could be made to mean anything.
+/// `at`: the other address, when that is the door it came in by; none for this Mac's own.
+fn host_ok(host: Option<&str>, port: u16, at: Option<Ipv4Addr>) -> bool {
+    let Some(h) = host else { return false };
+    match at {
+        Some(a) => h == format!("{a}:{port}"),
+        None => h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"),
+    }
+}
+
+pub(crate) fn start(s: Arc<Shared>, port: u16, token: String, utc_offset_secs: i32, also: Option<Ipv4Addr>) -> std::io::Result<Server> {
     if token.len() < 24 {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     l.set_nonblocking(true)?;
     let port = l.local_addr()?.port();
+    // The same port there. If that address isn't this Mac's, or the port is taken, nothing starts at all.
+    let mut doors = vec![l];
+    if let Some(a) = also {
+        let l = TcpListener::bind((a, port))?;
+        l.set_nonblocking(true)?;
+        doors.push(l);
+    }
     let stop = Arc::new(AtomicBool::new(false));
-    let (flag, open) = (stop.clone(), Arc::new(AtomicUsize::new(0)));
-    std::thread::Builder::new().name("afterimage-mcp".into()).spawn(move || {
+    // AIDEV-NOTE: counted apart, so strangers on the network holding connections open can't shut out an agent on this Mac.
+    let (flag, near, far) = (stop.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let listening = std::thread::Builder::new().name("afterimage-mcp".into()).spawn(move || {
         while !flag.load(SeqCst) {
-            let Ok((c, _)) = l.accept() else {
+            let Some((c, at)) = doors.iter().enumerate().find_map(|(i, l)| l.accept().ok().map(|x| (x.0, also.filter(|_| i == 1)))) else {
                 std::thread::sleep(Duration::from_millis(150));
                 continue;
             };
@@ -60,6 +102,7 @@ pub(crate) fn start(s: Arc<Shared>, port: u16, token: String, utc_offset_secs: i
                     self.0.fetch_sub(1, SeqCst);
                 }
             }
+            let open = if at.is_some() { &far } else { &near };
             open.fetch_add(1, SeqCst);
             let slot = Slot(open.clone());
             if open.load(SeqCst) > MAX_CONNECTIONS {
@@ -68,11 +111,11 @@ pub(crate) fn start(s: Arc<Shared>, port: u16, token: String, utc_offset_secs: i
             let (s, token, flag) = (s.clone(), token.clone(), flag.clone());
             let _ = std::thread::Builder::new().name("afterimage-mcp-request".into()).spawn(move || {
                 let _slot = slot;
-                let _ = serve(c, &s, port, &token, utc_offset_secs, &flag);
+                let _ = serve(c, &s, port, at, &token, utc_offset_secs, &flag);
             });
         }
     })?;
-    Ok(Server { port, stop })
+    Ok(Server { port, stop, listening: Some(listening) })
 }
 
 fn reply(c: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
@@ -84,7 +127,7 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn serve(mut c: TcpStream, s: &Shared, port: u16, token: &str, off: i32, stopped: &AtomicBool) -> std::io::Result<()> {
+fn serve(mut c: TcpStream, s: &Shared, port: u16, at: Option<Ipv4Addr>, token: &str, off: i32, stopped: &AtomicBool) -> std::io::Result<()> {
     c.set_nonblocking(false)?;
     c.set_read_timeout(Some(Duration::from_secs(5)))?;
     c.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -110,7 +153,7 @@ fn serve(mut c: TcpStream, s: &Shared, port: u16, token: &str, off: i32, stopped
     // Judged on the headers alone. Whoever is refused is heard out only a little (so they see the refusal and not a
     // broken connection); nobody gets to make us hold megabytes before proving who they are.
     let given = header("authorization").and_then(|a| a.strip_prefix("Bearer ").map(str::to_owned)).unwrap_or_default();
-    let refusal = if header("origin").is_some() || !matches!(header("host").as_deref(), Some(h) if h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")) {
+    let refusal = if header("origin").is_some() || !host_ok(header("host").as_deref(), port, at) {
         // A browser always says where a cross-site request comes from. No agent does.
         Some(("403 Forbidden", r#"{"error":"not allowed"}"#))
     } else if !same(&given, token) {
@@ -454,6 +497,31 @@ fn get_image(s: &Shared, a: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listens_elsewhere_only_on_the_persons_own_network() {
+        assert_eq!(extra(""), Ok(None));
+        assert_eq!(extra("  "), Ok(None));
+        assert_eq!(extra("127.0.0.1"), Ok(None));
+        for ok in ["192.168.1.20", "10.0.0.5", "172.16.3.4", "100.72.164.86", " 100.72.164.86 "] {
+            assert_eq!(extra(ok), Ok(Some(ok.trim().parse().unwrap())), "{ok}");
+        }
+        // Every address at once, the internet, a name (it could come to mean anything), another loopback, nonsense.
+        for bad in ["0.0.0.0", "8.8.8.8", "100.128.0.1", "my-mac.local", "localhost", "::", "::1", "fd7a::1", "127.0.0.2", "192.168.1.20:80", "x"] {
+            assert!(extra(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_request_must_name_the_address_it_came_in_by() {
+        let there = Some("100.72.164.86".parse().unwrap());
+        for (host, at, ok) in [("127.0.0.1:4319", None, true), ("localhost:4319", None, true), ("100.72.164.86:4319", None, false), ("100.72.164.86:4319", there, true),
+                               ("127.0.0.1:4319", there, false), ("localhost:4319", there, false), ("100.72.164.87:4319", there, false), ("100.72.164.86:80", there, false),
+                               ("100.72.164.86", there, false), ("my-mac.tailnet.ts.net:4319", there, false), ("evil.example", there, false), ("LOCALHOST:4319", None, false)] {
+            assert_eq!(host_ok(Some(host), 4319, at), ok, "{host} {at:?}");
+        }
+        assert!(!host_ok(None, 4319, there));
+    }
 
     fn shot(id: i64, at: i64, bundle: &str, title: &str, key: &str, front: bool) -> Shot {
         let moment = crate::store::Moment { taken_at: at, app_name: bundle.into(), bundle_id: bundle.into(), window_title: title.into(), window_key: key.into(), window_front: front, ..Default::default() };
