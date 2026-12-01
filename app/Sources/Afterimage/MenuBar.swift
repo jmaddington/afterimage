@@ -8,6 +8,8 @@ struct MenuBarContent: View {
 
     var body: some View {
         Text(model.statusLine)
+        // Always there while anything is left, whatever the line above is busy saying.
+        if let q = AppSettings.queueLine(waiting: Int(model.status?.waiting ?? 0), toDescribe: Int(model.status?.toDescribe ?? 0)) { Text(q) }
         ForEach(model.missingPermissions, id: \.name) { m in
             Button("Allow \(m.name)…") { m == .screen ? Permissions.openScreenSettings() : Permissions.openAccessibilitySettings() }
         }

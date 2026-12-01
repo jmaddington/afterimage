@@ -222,6 +222,9 @@ pub struct Status {
     /// Why pictures that should wait are being checked at once instead. Empty: nothing is wrong.
     #[uniffi(default = "")]
     pub waiting_trouble: String,
+    /// Saved pictures that still have no description.
+    #[uniffi(default = 0)]
+    pub to_describe: u32,
 }
 
 /// A request to forget a span of time.
@@ -801,6 +804,7 @@ impl Engine {
             describing: self.s.describing.load(SeqCst),
             waiting: waiting::count(&self.s.root),
             waiting_trouble: lock(&self.s.waiting_trouble).clone(),
+            to_describe: lock(&self.s.store).stats().map_or(0, |s| s.pending.min(u64::from(u32::MAX)) as u32),
         }
     }
 
@@ -2355,6 +2359,28 @@ mod tests {
         // One place is always left for a picture that needs checking.
         assert!((2..=3).contains(&most), "{most}");
         e.shutdown();
+    }
+
+    #[test]
+    fn status_says_how_many_pictures_are_still_to_describe() {
+        const CLEAN: &str = r#"{"findings":[],"description":"a quiet screen","tags":[]}"#;
+        let d = tempfile::tempdir().unwrap();
+        let c = Config { lm_url: fake_lm(CLEAN, 200), describe: DescribeWhen::Never, ..config(true) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c.clone(), Arc::new(FakeHost(Default::default()))).unwrap();
+        assert_eq!(e.status().to_describe, 0);
+        for i in 0..2u8 {
+            let mut f = frame(now_ms());
+            f.rgba[0] = i;
+            e.ingest(f);
+            wait(|| e.stats().unwrap().count == u64::from(i) + 1);
+        }
+        // Somebody is at the Mac and the model is being left alone: saved, and waiting for their descriptions.
+        e.set_config(Config { describe: DescribeWhen::Always, defer_ai: true, ..c.clone() });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((e.status().to_describe, e.stats().unwrap().pending), (2, 2));
+        e.set_idle(true);
+        wait(|| e.status().to_describe == 0);
+        assert_eq!(e.stats().unwrap().pending, 0);
     }
 
     #[test]

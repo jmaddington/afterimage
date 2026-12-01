@@ -143,6 +143,14 @@ import Observation
         "claude mcp add --transport http afterimage http://127.0.0.1:\(port)/mcp --header \"Authorization: Bearer $(cat '\(tokenFile)')\""
     }
 
+    /// What the model still has to do, for the menu: pictures set aside to be checked, saved ones without a
+    /// description. Nil when there is nothing.
+    public nonisolated static func queueLine(waiting: Int, toDescribe: Int) -> String? {
+        let n = { (i: Int) in i.formatted(.number.locale(Locale(identifier: "en_US"))) }
+        let parts = [waiting > 0 ? "\(n(waiting)) to check" : nil, toDescribe > 0 ? "\(n(toDescribe)) to describe" : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     /// Settings for an MCP client that takes JSON (Claude Desktop, Cursor and others).
     /// `host`: 127.0.0.1 for an app on this Mac; the other address for one elsewhere on the person's network.
     public nonisolated static func agentConfig(host: String = "127.0.0.1", port: Int, token: String) -> String {
