@@ -303,6 +303,8 @@ struct Shared {
     waiting_tries: Mutex<HashMap<PathBuf, u32>>,
     /// The model couldn't be reached for a sealed picture: none is tried again before this.
     waiting_put_off: Mutex<Instant>,
+    /// The model couldn't be reached for the pictures waiting sealed. New pictures don't queue behind them meanwhile.
+    waiting_away: AtomicBool,
     /// How long steps took, not yet written down (developer mode), each with when it began. Taken alone.
     timed: Mutex<Vec<(i64, Timing)>>,
     /// Model key -> how many requests it answers at once, and when that was learnt. Taken alone.
@@ -359,7 +361,7 @@ impl Engine {
             hasher: RandomState::new(), forgotten: Default::default(), loaded_by_us: Default::default(),
             last_lm_use: Mutex::new(Instant::now()), lm_state: Mutex::new(LmState::Unknown), links: Default::default(),
             discarded: AtomicU64::new(0), reason: Default::default(), busy: AtomicBool::new(false),
-            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_trouble: Default::default(), slots: Default::default(), describing_ids: Default::default(), timed: Default::default(),
+            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_away: AtomicBool::new(false), waiting_trouble: Default::default(), slots: Default::default(), describing_ids: Default::default(), timed: Default::default(),
         });
         for (name, f) in [("afterimage-save", save_loop as fn(Arc<Shared>)), ("afterimage-index", index_loop)] {
             let s = s.clone();
@@ -981,7 +983,12 @@ impl Shared {
     }
 
     /// Pictures are waiting sealed that will still be tried: a new one takes its turn after them.
+    // AIDEV-NOTE: not while the model is out of reach: the queue can't move then, and a new picture is saved as it
+    // AIDEV-NOTE: would be with nothing waiting (`require_ai` decides), not sealed until LM Studio comes back.
     fn behind(&self) -> bool {
+        if self.waiting_away.load(SeqCst) {
+            return false;
+        }
         let tries = lock(&self.waiting_tries);
         waiting::list(&self.root).iter().any(|e| tries.get(&e.path).is_none_or(|n| *n < 6))
     }
@@ -1067,6 +1074,7 @@ impl Shared {
                     *n
                 };
                 away = !reachable;
+                self.waiting_away.store(away, SeqCst);
                 if tries < 3 {
                     *lock(&self.waiting_put_off) = Instant::now() + Duration::from_secs(if reachable { 3 } else { 30 });
                     done = false;
@@ -1077,6 +1085,7 @@ impl Shared {
                 }
             }
             if done {
+                self.waiting_away.store(false, SeqCst);
                 // From when it was taken to when it was dealt with.
                 let since = Instant::now().checked_sub(Duration::from_millis((now_ms() - e.taken_at).max(0) as u64)).unwrap_or_else(Instant::now);
                 self.timed("waited", since, result.is_ok(), "", "", f.width as u64 * f.height as u64, f.lines.len(), 0);
@@ -2263,6 +2272,24 @@ mod tests {
         e.set_idle(true);
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!((e.stats().unwrap().count, e.status().waiting, e.status().discarded), (0, 1, 0));
+        e.shutdown();
+    }
+
+    #[test]
+    fn a_new_picture_does_not_wait_behind_ones_the_model_cannot_be_reached_for() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        let c = Config { lm_url: fake_lm(FOUND, 200), model: "gone".into(), defer_ai: true, ..config(false) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c, h.clone()).unwrap();
+        e.ingest(secretive(1000));
+        wait(|| e.status().waiting == 1);
+        e.set_idle(true);
+        std::thread::sleep(Duration::from_millis(1500));
+        // The one that was promised the model stays sealed; the new one is saved as any picture is without the model.
+        e.ingest(secretive(5000));
+        wait(|| e.stats().unwrap().count == 1);
+        assert_eq!(e.status().waiting, 1);
+        assert_eq!(e.list(Filter::default(), 5, 0).unwrap()[0].moment.taken_at, 5000);
         e.shutdown();
     }
 
