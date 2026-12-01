@@ -114,7 +114,7 @@ re!(NEXT_PAIR, r"&[A-Za-z0-9_.\-\[\]%]+=");
 re!(NOT_A_VALUE_WHOLE, r"(?i)^(?:forgot|forgotten|reset|show|hide|sign\s*in|log\s*in|sign\s*up|continue|submit|cancel|save|remember|required|optional|must|characters?|enter|confirm|change|manager|generate|copy|username|email|user\s*name)\W*$");
 re!(CODE_SHAPED, r"^[A-Z0-9]{4,}(?:-[A-Z0-9]{2,})+$|^[A-Z0-9]{8,}$");
 re!(PATH_TOKEN, r"^[A-Za-z0-9_\-]{20,}$");
-re!(SECRET_NEAR, r"(?i)pass|\bpin\b|code|secret|recovery|\bkey|token|ssn|social|combination");
+re!(SECRET_NEAR, r"(?i)pass|\bpin\b|code|secret|recovery|\bkey|key\b|api_?key|token|ssn|social|combination|auth|bearer|credential");
 // "Secret key   8f14e4..." laid out in columns, with nothing but space between.
 re!(LABELLED, r"(?i)\b(?:api[\s_-]?key|secret(?:[\s_-]?key)?|client[\s_-]?secret|access[\s_-]?(?:key|token)|private[\s_-]?key|auth[\s_-]?token|token|password|passcode)\b\s{1,6}([A-Za-z0-9_\-+/=.~]{16,})");
 re!(PLACEHOLDER, r"(?i)^<[^>]*>$|^your(?:[_\-](?:api|secret|token|key|password|here|access|client|id|value|own))+$|^\$\{[^}]*\}$|^\{\{[^}]*\}\}$|^(?-i:\$[A-Z_][A-Z0-9_]*)$|^\$\([^)]*\)?$|^%\([A-Za-z_]+\)s$|^changeme$|^placeholder$|^x{3,}$|^\.{3,}$");
@@ -218,7 +218,21 @@ fn entropy(s: &str) -> f64 {
 }
 
 fn looks_random(t: &str) -> bool {
-    if UUID.is_match(t) {
+    // AIDEV-NOTE: a path is judged a folder at a time. Taken whole, the capitals of one folder and the digits of
+    // AIDEV-NOTE: another made a device id or a hash in a file listing look like a key (seen live, ncdu). A token
+    // AIDEV-NOTE: that merely has slashes in it (base64) is still judged whole.
+    let pieces: Vec<&str> = t.split('/').collect();
+    let wordy = |p: &&&str| p.len() >= 3 && p.chars().all(|c| c.is_ascii_alphabetic() || c == '.') && p.chars().skip(1).all(|c| !c.is_ascii_uppercase());
+    if pieces.len() > 1 && pieces.iter().filter(wordy).count() >= 2 {
+        return pieces.iter().any(|piece| random_piece(piece, 16));
+    }
+    random_piece(t, if pieces.len() > 1 { 16 } else { 12 })
+}
+
+/// `run`: how long an unbroken stretch must be.
+fn random_piece(t: &str, run: usize) -> bool {
+    // Ids and hashes name things; they don't open them. Hidden only where something beside them says otherwise.
+    if UUID.is_match(t) || t.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return false;
     }
     let up = t.chars().any(|c| c.is_ascii_uppercase());
@@ -230,7 +244,7 @@ fn looks_random(t: &str) -> bool {
     }
     // Paths and kebab/snake identifiers are many short words; random tokens have long unbroken runs.
     let longest = t.split(['/', '-', '_', '=', '+']).map(str::len).max().unwrap_or(0);
-    longest >= 16 || t.matches('/').count() == 0 && longest >= 12
+    longest >= run
 }
 
 /// A phone number as people write one: grouped, or with a + or brackets.
@@ -249,6 +263,14 @@ pub fn keep_despite_model(value: &str, kind: SecretKind, near: &str) -> bool {
         return false;
     }
     let v = value.trim();
+    // A UUID with nothing beside it that says key or token is the name of a folder, a message, a request.
+    // AIDEV-NOTE: privacy-critical. Called a key by the model, it is kept only where it plainly names a folder: in a path.
+    if UUID.is_match(v) {
+        let in_path = near.match_indices(v).any(|(i, m)| near[..i].ends_with('/') || near[i + m.len()..].starts_with('/'));
+        if kind == SecretKind::Other || kind == SecretKind::Key && in_path {
+            return true;
+        }
+    }
     let digits = v.chars().filter(char::is_ascii_digit).count();
     let phone = phone_like(v) && digits >= 10 && (v.starts_with(['+', '(']) || PHONE_334.is_match(v));
     kind == SecretKind::Other && (phone || EMAIL.is_match(v) || NAME.is_match(v))
@@ -898,12 +920,20 @@ fn folded(text: &str) -> impl Iterator<Item = (char, Range<usize>)> + '_ {
         .flat_map(|(i, c)| latin(c).to_lowercase().map(move |l| (fold(l), i..i + c.len_utf8())))
 }
 
+/// One word, nothing but letters: what a name or a common word looks like, and few passwords do.
+pub fn plain_word(value: &str) -> bool {
+    let v = value.trim();
+    !v.is_empty() && v.chars().all(char::is_alphabetic)
+}
+
 /// Every place a known secret appears, however it is spaced, grouped or broken across rows.
 pub fn find_secret(lines: &[TextLine], value: &str) -> Vec<(usize, Range<usize>)> {
     let needle: Vec<char> = folded(value).map(|x| x.0).collect();
     let mut out: Vec<(usize, Range<usize>)> = Vec::new();
-    if needle.len() < 6 {
-        // Too short to match loosely: as a word of its own, spacing and all.
+    // AIDEV-NOTE: an ordinary word (letters only) is matched as a word. Loosely, "Notion" was hidden inside every
+    // AIDEV-NOTE: identifier that held it, and a word OCR split in two matched across the gap.
+    if needle.len() < 6 || plain_word(value) {
+        // Too short or too ordinary to match loosely: as a word of its own, spacing and all.
         let v = latinised(value.trim(), true).0.to_ascii_lowercase();
         let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
         for (i, l) in lines.iter().enumerate().filter(|_| v.chars().any(char::is_alphanumeric)) {
@@ -969,6 +999,44 @@ mod tests {
     }
     fn masked(t: &str) -> String {
         mask_text(t)
+    }
+
+    #[test]
+    fn paths_and_ids_are_not_secrets_by_their_looks() {
+        let line = |t: &str| TextLine { text: t.into(), rect: Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.1 }, tokens: vec![], code: false };
+        // A listing of folders: device ids, UUIDs and hashes in the names. Nothing here is a credential.
+        for t in [
+            "/Users/dana/Library/Application Support/MobileSync/Backup/00008110-001A2D3E4F5A801E/Manifest",
+            "...ilStorage/V10/2B7C9A40-1E5F-4D3A-9C61-0F8E7D6B5A49/Messages.mbox/A1DB9D78-042F-42D5-8A14-885FD3DB4B9F/Data/8/9/6/Attachments",
+            "/Users/dana/Library/Developer/Xcode/DerivedData/Afterimage-bqxkzjwhvnrtdlfgmcpsayoeiuwh/Build",
+            "/Users/dana/.cache/blobs/sha256/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        ] {
+            assert!(scan(&[line(t)]).is_empty(), "{t}: {:?}", scan(&[line(t)]).iter().map(|h| h.why).collect::<Vec<_>>());
+        }
+        // A token that merely has a slash in it is still one.
+        assert!(!scan(&[line("xK9/mQ2vLp8ZrT4wN7bYc3HdF6gJs1Aa")]).is_empty());
+        // The model calling a bare UUID a key is overruled unless something beside it says so.
+        let id = "A1DB9D78-042F-42D5-8A14-885FD3DB4B9F";
+        assert!(keep_despite_model(id, SecretKind::Key, "/Mail/V10/A1DB9D78-042F-42D5-8A14-885FD3DB4B9F/Data"));
+        assert!(keep_despite_model(id, SecretKind::Other, "request id A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"));
+        // Called a key and not in a path: the model is believed.
+        assert!(!keep_despite_model(id, SecretKind::Key, "A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"));
+        for label in ["api_key A1DB9D78-042F-42D5-8A14-885FD3DB4B9F", "apiKey=/A1DB9D78-042F-42D5-8A14-885FD3DB4B9F/", "Authorization: Bearer A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"] {
+            assert!(!keep_despite_model(id, SecretKind::Other, label), "{label}");
+        }
+        assert!(!keep_despite_model(id, SecretKind::Key, "API key: A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"));
+        assert!(!keep_despite_model(id, SecretKind::Password, "A1DB9D78-042F-42D5-8A14-885FD3DB4B9F"));
+    }
+
+    #[test]
+    fn an_ordinary_word_is_found_as_a_word_and_not_inside_others() {
+        let line = |t: &str| TextLine { text: t.into(), rect: Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.1 }, tokens: vec![], code: false };
+        let l = [line("Notion isn't part of it; see mcp__plugin_Notion_notion__ and the notional cost"), line("no tion here")];
+        let found: Vec<&str> = find_secret(&l, "Notion").into_iter().map(|(i, r)| &l[i].text[r]).collect();
+        assert_eq!(found, ["Notion", "Notion", "notion"]);
+        // Anything with a digit or a sign in it is still found however it is spaced, cased or broken.
+        let l = [line("pw hunter 22 and HUNTER22x")];
+        assert_eq!(find_secret(&l, "hunter22").len(), 2);
     }
 
     #[test]
