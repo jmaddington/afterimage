@@ -5,7 +5,7 @@
 //! AIDEV-NOTE: that passed the capture check (the caller says so with `title_ok`); otherwise just "it was the browser".
 //! AIDEV-NOTE: A title is kept only as a saved picture of that window left it (rules and model), never as sampled.
 
-use crate::privacy::{Exclusions, hide_app, shows_pages as is_browser};
+use crate::privacy::{BrowserWindow, Exclusions, hide_app, shows_pages as is_browser, site_of};
 
 /// A window that was open, as the screen reported it.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize, uniffi::Record)]
@@ -25,6 +25,17 @@ pub struct ActivitySample {
     pub title_ok: bool,
     /// Every other window on screen.
     pub others: Vec<OpenWindow>,
+    /// When a browser is in front: its windows as accessibility read them, all of them, with their pages and the
+    /// controls that tell a private window. Empty when anything couldn't be read. Only the site's name is ever kept
+    /// (`privacy::site_of`).
+    #[uniffi(default = [])]
+    pub pages: Vec<BrowserWindow>,
+    /// The address of the page in front.
+    #[uniffi(default = "")]
+    pub page_url: String,
+    /// A microphone or camera was in use: the person is in a call, however still the keyboard.
+    #[uniffi(default = false)]
+    pub call: bool,
 }
 
 /// One stretch during which the same window was in front.
@@ -37,9 +48,97 @@ pub struct ActivitySpan {
     pub app: String,
     pub bundle_id: String,
     pub title: String,
+    /// The site in front, for a browser: its host only ("github.com"), never the rest of the address. Often empty.
     pub url: String,
     pub private_time: bool,
     pub others: Vec<OpenWindow>,
+    /// A microphone or camera was in use.
+    #[uniffi(default = false)]
+    pub call: bool,
+}
+
+/// One line of where the time went: an app, or a site on a level with apps.
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct DayRow {
+    /// "site:<host>" or "app:<bundle id>": the same for the same thing on any day.
+    pub key: String,
+    pub name: String,
+    /// The app, or the browser the site was first seen in.
+    pub bundle_id: String,
+    pub site: bool,
+    pub ms: i64,
+    /// Its windows or pages by title, longest first; a few.
+    pub titles: Vec<DayTitle>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct DayTitle {
+    pub title: String,
+    pub ms: i64,
+}
+
+/// A span of time summed up.
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct Day {
+    pub from: i64,
+    pub to: i64,
+    /// At the Mac: everything in `rows`, and private time.
+    pub active_ms: i64,
+    pub private_ms: i64,
+    pub call_ms: i64,
+    /// Longest first.
+    pub rows: Vec<DayRow>,
+    /// The stretches, cut to the span asked for.
+    pub spans: Vec<ActivitySpan>,
+}
+
+/// Which line of the day a stretch counts towards. Empty for private time.
+pub fn row_key(s: &ActivitySpan) -> String {
+    match (s.private_time, s.url.is_empty()) {
+        (true, _) => String::new(),
+        (_, false) => format!("site:{}", s.url),
+        _ => format!("app:{}", if s.bundle_id.is_empty() { &s.app } else { &s.bundle_id }.to_lowercase()),
+    }
+}
+
+const MAX_TITLES: usize = 6;
+
+pub fn summarize(spans: Vec<ActivitySpan>, from: i64, to: i64) -> Day {
+    let mut d = Day { from, to, ..Default::default() };
+    for mut s in spans {
+        (s.start, s.end) = (s.start.max(from), s.end.min(to));
+        let ms = s.end - s.start;
+        if ms <= 0 {
+            continue;
+        }
+        d.active_ms += ms;
+        d.call_ms += if s.call { ms } else { 0 };
+        let key = row_key(&s);
+        if s.private_time {
+            d.private_ms += ms;
+        } else {
+            let at = d.rows.iter().position(|r| r.key == key).unwrap_or_else(|| {
+                let site = !s.url.is_empty();
+                d.rows.push(DayRow { key, name: if site { s.url.clone() } else { s.app.clone() }, bundle_id: s.bundle_id.clone(), site, ..Default::default() });
+                d.rows.len() - 1
+            });
+            let r = &mut d.rows[at];
+            r.ms += ms;
+            if !s.title.is_empty() {
+                match r.titles.iter_mut().find(|t| t.title == s.title) {
+                    Some(t) => t.ms += ms,
+                    None => r.titles.push(DayTitle { title: s.title.clone(), ms }),
+                }
+            }
+        }
+        d.spans.push(s);
+    }
+    d.rows.sort_by(|a, b| b.ms.cmp(&a.ms).then_with(|| a.key.cmp(&b.key)));
+    for r in &mut d.rows {
+        r.titles.sort_by(|a, b| b.ms.cmp(&a.ms).then_with(|| a.title.cmp(&b.title)));
+        r.titles.truncate(MAX_TITLES);
+    }
+    d
 }
 
 const MAX_TITLE: usize = 300;
@@ -74,7 +173,18 @@ pub fn describe(ex: &Exclusions, s: &ActivitySample, cleared: &dyn Fn(u64) -> Op
     others.dedup();
     others.truncate(MAX_OTHERS);
     match allowed(ex, &s.front, s.title_ok, cleared) {
-        Some(f) => (ActivitySpan { app: f.app, bundle_id: f.bundle_id, title: f.title, others, ..Default::default() }, key(&s.front.bundle_id, &s.front.title)),
+        Some(f) => {
+            let site = site_of(ex, &s.front.bundle_id, &s.pages, &s.page_url).unwrap_or_default();
+            let mut k = key(&s.front.bundle_id, &s.front.title);
+            // Another site in the same window is another stretch, even under the same title.
+            if !site.is_empty() {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (k, &site).hash(&mut h);
+                k = h.finish().max(1);
+            }
+            (ActivitySpan { app: f.app, bundle_id: f.bundle_id, title: f.title, url: site, call: s.call, others, ..Default::default() }, k)
+        }
         // Something excluded was in front. What else was open is nobody's clue to what it was.
         None => (ActivitySpan { private_time: true, ..Default::default() }, 0),
     }
@@ -97,7 +207,7 @@ mod tests {
         OpenWindow { app: app.into(), bundle_id: bundle.into(), title: title.into() }
     }
     fn sample(front: OpenWindow, ok: bool, others: Vec<OpenWindow>) -> ActivitySample {
-        ActivitySample { at: 1, front, title_ok: ok, others }
+        ActivitySample { at: 1, front, title_ok: ok, others, ..Default::default() }
     }
     /// As if every window had been photographed and its title came through unchanged but for one word.
     fn all(_: u64) -> Option<String> {
@@ -143,6 +253,59 @@ mod tests {
         let (s, _) = describe(&ex(), &sample(w("Xcode", "com.apple.dt.Xcode", "x"), true, vec![chrome()]), &all);
         assert_eq!(s.others, vec![w("Google Chrome", "com.google.Chrome", "")]);
         assert!(!may_retitle("com.google.Chrome") && may_retitle("com.apple.dt.Xcode"));
+    }
+
+    #[test]
+    fn a_browser_in_front_is_recorded_with_its_site_and_a_call_as_a_call() {
+        let page = |url: &str| BrowserWindow { title: Some("Pull requests".into()), urls: vec![url.into()], control_labels: vec!["Reload".into()], ..Default::default() };
+        let chrome = |url: &str| ActivitySample { at: 1, front: w("Google Chrome", "com.google.Chrome", "Pull requests"), pages: vec![page(url)], page_url: url.into(), ..Default::default() };
+        let (s, k) = describe(&ex(), &chrome("https://github.com/acme/shop/pulls?q=secret"), &none);
+        // The site's name without the picture's check; the title still waits for it.
+        assert_eq!((s.url.as_str(), s.title.as_str(), s.call), ("github.com", "", false));
+        let (t, k2) = describe(&ex(), &chrome("https://gitlab.com/acme"), &none);
+        assert_eq!(t.url, "gitlab.com");
+        assert!(k != k2 && k != key("com.google.Chrome", "Pull requests"));
+        // A site the person shut out is only "the browser".
+        let shut = Exclusions { sites: vec!["github.com".into()], ..ex() };
+        assert_eq!(describe(&shut, &chrome("https://github.com/acme"), &none).0.url, "");
+        // Not a browser: whatever it claims to be showing is no site.
+        let mut xcode = chrome("https://github.com/acme");
+        xcode.front = w("Xcode", "com.apple.dt.Xcode", "x");
+        xcode.call = true;
+        let (x, _) = describe(&ex(), &xcode, &none);
+        assert_eq!((x.url.as_str(), x.call), ("", true));
+        // Private time says nothing, not even that there was a call.
+        xcode.front = w("Bitwarden", "com.bitwarden.desktop", "Vault");
+        assert_eq!(describe(&ex(), &xcode, &none).0, ActivitySpan { private_time: true, ..Default::default() });
+    }
+
+    #[test]
+    fn a_day_is_summed_by_app_and_by_site_within_the_hours_asked_for() {
+        let span = |start: i64, end: i64, app: &str, site: &str, title: &str| ActivitySpan { start, end, app: app.into(), bundle_id: format!("com.{}", app.to_lowercase()), url: site.into(), title: title.into(), ..Default::default() };
+        let mut call = span(700, 900, "Zoom", "", "Standup");
+        call.call = true;
+        let d = summarize(
+            vec![
+                span(0, 150, "Chrome", "github.com", "PR 27"),
+                span(150, 400, "Xcode", "", "lib.rs"),
+                span(400, 500, "Chrome", "github.com", "PR 28"),
+                span(500, 600, "Chrome", "", ""),
+                ActivitySpan { start: 600, end: 700, private_time: true, ..Default::default() },
+                call,
+                span(900, 1300, "Chrome", "github.com", "PR 27"),
+            ],
+            100,
+            1000,
+        );
+        // Only the part inside 100..1000 counts: the first stretch loses 100, the last 300.
+        assert_eq!((d.active_ms, d.private_ms, d.call_ms), (900, 100, 200));
+        let rows: Vec<(&str, &str, bool, i64)> = d.rows.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.site, r.ms)).collect();
+        // A site stands on a level with apps; the browser with no site read is its own line.
+        assert_eq!(rows, [("app:com.xcode", "Xcode", false, 250), ("site:github.com", "github.com", true, 250), ("app:com.zoom", "Zoom", false, 200), ("app:com.chrome", "Chrome", false, 100)]);
+        assert_eq!(d.rows[1].titles, [DayTitle { title: "PR 27".into(), ms: 150 }, DayTitle { title: "PR 28".into(), ms: 100 }]);
+        assert_eq!((d.spans.len(), d.spans[0].start, d.spans[6].end), (7, 100, 1000));
+        assert_eq!(row_key(&d.spans[4]), "");
+        assert!(summarize(vec![span(0, 50, "A", "", "")], 100, 200).spans.is_empty());
     }
 
     #[test]

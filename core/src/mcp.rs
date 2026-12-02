@@ -391,7 +391,7 @@ fn activity(s: &Shared, a: &Value, off: i32) -> Result<Value, String> {
         out.push(if sp.private_time {
             json!({"from": iso(start, off), "to": iso(end, off), "minutes": minutes, "private": "Something the person chose to keep out was in front."})
         } else {
-            json!({"from": iso(start, off), "to": iso(end, off), "minutes": minutes, "app": sp.app, "bundle_id": sp.bundle_id, "window": sp.title, "page": sp.url,
+            json!({"from": iso(start, off), "to": iso(end, off), "minutes": minutes, "app": sp.app, "bundle_id": sp.bundle_id, "window": sp.title, "site": sp.url, "in_call": sp.call,
                    "also_open": sp.others.iter().map(|w| if w.title.is_empty() { w.app.clone() } else { format!("{}: {}", w.app, w.title) }).collect::<Vec<_>>()})
         });
     }

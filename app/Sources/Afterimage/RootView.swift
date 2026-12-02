@@ -46,9 +46,13 @@ struct LibraryView: View {
                 }
         } detail: {
             ZStack {
-                GridView().opacity(model.open == nil ? 1 : 0).allowsHitTesting(model.open == nil)
-                if let s = model.openShot {
-                    ViewerView(shot: s).transition(.opacity.combined(with: .scale(scale: 0.985)))
+                if model.place == .day {
+                    DayScreen(engine: model.engine, tracking: settings.trackActivity) { model.show(at: $0) }
+                } else {
+                    GridView().opacity(model.open == nil ? 1 : 0).allowsHitTesting(model.open == nil)
+                    if let s = model.openShot {
+                        ViewerView(shot: s).transition(.opacity.combined(with: .scale(scale: 0.985)))
+                    }
                 }
             }
             .animation(.smooth(duration: 0.22), value: model.open == nil)
@@ -61,12 +65,17 @@ struct LibraryView: View {
         .searchFocused($searchFocused)
         .onChange(of: model.focusSearch) { searchFocused = true }
         .onAppear { model.installKeys() }
-        .onChange(of: model.query) { model.open = nil }
+        .onChange(of: model.query) {
+            model.open = nil
+            // Searching is for pictures.
+            if model.place == .day, model.isSearching { model.place = .all }
+        }
     }
 
     private var title: String {
         switch model.place {
         case .all: "Library"
+        case .day: "Day"
         case .kept: "Kept"
         case .hidden: "With Secrets Hidden"
         case .app(let b): model.apps.first { $0.bundleId == b }?.name ?? "App"
@@ -74,6 +83,7 @@ struct LibraryView: View {
         }
     }
     private var subtitle: String {
+        if model.place == .day { return "Where the time went" }
         if model.isSearching { return model.searching ? "Searching" : Words.count(model.shots.count, "result", "results") }
         return model.statusLine
     }
@@ -85,13 +95,15 @@ struct LibraryView: View {
                 Button("Back", systemImage: "chevron.left") { model.open = nil }.help("Back to the library")
             }
         }
-        ToolbarItem {
+        if model.place != .day {
+          ToolbarItem {
             Menu {
                 Picker("When", selection: $model.scope) { ForEach(DateScope.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.inline).labelsHidden()
             } label: {
                 Label("When", systemImage: model.scope == .any ? "calendar" : "calendar.badge.checkmark")
             }
             .help("Show pictures from \(model.scope.rawValue.lowercased())")
+          }
         }
         ToolbarItem {
             if case .watching = recorder.state {
@@ -195,6 +207,9 @@ struct Sidebar: View {
                 Label("Kept", systemImage: "bookmark").badge(Int(model.stats.kept)).tag(Place.kept)
                 Label("Secrets Hidden", systemImage: "eye.slash").badge(Int(model.stats.hidden)).tag(Place.hidden)
             }
+            Section {
+                Label("Day", systemImage: "clock").tag(Place.day)
+            }
             if model.displays.count > 1 {
                 Section("Displays") {
                     ForEach(model.displays, id: \.name) { d in
@@ -211,7 +226,7 @@ struct Sidebar: View {
                 }
             }
         }
-        .onCommand(#selector(NSResponder.selectAll(_:))) { model.selection = Set(model.shots.map(\.id)) }
+        .onCommand(#selector(NSResponder.selectAll(_:))) { if model.place != .day { model.selection = Set(model.shots.map(\.id)) } }
         .safeAreaInset(edge: .bottom) {
             HStack {
                 Text(Words.bytes(model.stats.bytes)).monospacedDigit()

@@ -5,6 +5,17 @@ import AfterimageKit
 import Foundation
 
 let args = CommandLine.arguments
+// presence: who is using a microphone, whether a camera is on, and what is keeping the display awake, as the activity log sees it.
+if args.count == 4, args[1] == "day" {
+    try MainActor.assumeIsolated { try dayShot(dir: args[2], out: args[3]) }
+    exit(0)
+}
+if args.count == 2, args[1] == "presence" {
+    let t = Date()
+    let (mic, cam, awake) = (Presence.micUsers(), Presence.cameraOn(), Presence.keepingAwake())
+    print("microphone: \(mic)\ncamera on: \(cam)\nkeeping the display awake (pids): \(awake.sorted())\ncall: \(Presence.inCall(camera: cam, mic: mic, ignoring: []))\ntook \(Int(Date().timeIntervalSince(t) * 1000)) ms")
+    exit(0)
+}
 guard args.count >= 3 else { print("usage: afterimage-checks seed <dir> [fixtures] | ocr <png> | compare <dir> [pictures]"); exit(2) }
 if args[1] == "ocr" {
     guard let i = Pixels.load(args[2]) else { print("can't read \(args[2])"); exit(1) }

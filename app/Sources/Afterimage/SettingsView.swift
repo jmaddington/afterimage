@@ -59,8 +59,13 @@ private struct CaptureSettings: View {
             }
             Section {
                 Toggle("Keep a log of the window in front", isOn: $settings.trackActivity)
+                if settings.trackActivity {
+                    Stepper("Away after \(settings.awayMinutes) minute\(settings.awayMinutes == 1 ? "" : "s") without a key or the pointer", value: $settings.awayMinutes, in: 1...60)
+                    Toggle("A camera being on counts as a call", isOn: $settings.cameraMeansCall)
+                    ListeningApps()
+                }
             } footer: {
-                Text("Which app and window you were in, for how long, and what else was open. No pictures. Apps you exclude show only as private time. A window’s title is kept only once a picture of that window has been checked for secrets and saved.").foregroundStyle(.secondary)
+                Text("Which app and window you were in, for how long, and what else was open. In a browser, the site’s name (never the rest of the address), and nothing for private windows or sites you exclude. No pictures. Apps you exclude show only as private time. A window’s title is kept only once a picture of that window has been checked for secrets and saved. During a call, or a video in the window in front, you count as here however still the keyboard.").foregroundStyle(.secondary)
             }
             Section {
                 Toggle("Open at login", isOn: $login)
@@ -439,5 +444,40 @@ private struct BrowserSection: View {
     private func act(_ f: () throws -> Void) {
         do { try f(); problem = nil } catch { problem = error.localizedDescription }
         changed += 1
+    }
+}
+
+/// Apps that hold the microphone all the time, which the activity log shouldn't take for a call.
+struct ListeningApps: View {
+    @Environment(AppSettings.self) private var settings
+    @State private var using: [String] = []
+
+    var body: some View {
+        LabeledContent("Not a call when listening") {
+            VStack(alignment: .trailing, spacing: 6) {
+                ForEach(settings.alwaysListening, id: \.self) { b in
+                    HStack(spacing: 6) {
+                        Text(Self.name(b))
+                        Button("Remove", systemImage: "minus.circle") { settings.alwaysListening.removeAll { $0 == b } }.buttonStyle(.borderless).labelStyle(.iconOnly)
+                    }
+                }
+                Menu(using.isEmpty ? "Nothing is using the microphone" : "Add an App Using the Microphone Now") {
+                    ForEach(using, id: \.self) { b in Button(Self.name(b)) { settings.alwaysListening.append(b) } }
+                }
+                .disabled(using.isEmpty).fixedSize()
+            }
+        }
+        .help("A dictation or note-taking app that always listens would otherwise make every minute look like a call")
+        .task {
+            while !Task.isCancelled {
+                let mic = await Task.detached { Presence.micUsers() }.value
+                using = mic.filter { !$0.isEmpty && !settings.alwaysListening.contains($0) && $0 != Bundle.main.bundleIdentifier }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    static func name(_ bundle: String) -> String {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle).map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") } ?? bundle
     }
 }
