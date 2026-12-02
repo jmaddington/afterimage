@@ -6,6 +6,8 @@ import SwiftUI
 
 enum Place: Hashable {
     case all, kept, hidden
+    /// Where the time went: no pictures, the activity log.
+    case day
     case app(String)
     case display(String)
 }
@@ -66,7 +68,9 @@ extension Shot {
     var query = "" { didSet { if query != oldValue { searchSoon() } } }
     var searching = false
     var selection: Set<Int64> = []
-    var open: Int64?
+    var open: Int64? { didSet { if open == nil, upTo != nil { upTo = nil; reload() } } }
+    /// Opened from the Day view: the library is listed from this moment back, so a picture from long ago is in it.
+    private var upTo: Int64?
     var focusSearch = 0
     var confirmDelete: [Int64]?
     var confirmForget: Forget?
@@ -202,6 +206,8 @@ extension Shot {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             MainActor.assumeIsolated {
                 guard let self, let w = e.window, w.isKeyWindow, w.identifier?.rawValue.contains("library") == true else { return e }
+                // AIDEV-NOTE: the Day view shows no pictures: no key there may move, open or delete one unseen.
+                guard self.place != .day else { return e }
                 let busy = w.attachedSheet != nil || self.confirmDelete != nil || self.confirmForget != nil || self.problem != nil
                 guard let a = LibraryKeys.action(keyCode: e.keyCode, modifiers: e.modifierFlags, typing: w.firstResponder is NSText, busy: busy, viewing: self.open != nil) else { return e }
                 switch a {
@@ -261,9 +267,9 @@ extension Shot {
 
     private var filter: Filter {
         let (from, to) = scope.range
-        var f = Filter(text: query, bundleId: nil, from: from, to: to, onlyKept: false, onlyHidden: false)
+        var f = Filter(text: query, bundleId: nil, from: from, to: upTo ?? to, onlyKept: false, onlyHidden: false)
         switch place {
-        case .all: break
+        case .all, .day: break
         case .kept: f.onlyKept = true
         case .hidden: f.onlyHidden = true
         case .app(let b): f.bundleId = b
@@ -346,6 +352,12 @@ extension Shot {
         selection = [id]
         open = id
         reload()
+    }
+    /// From the Day view: the picture nearest a moment, wherever in the library it is.
+    func show(at shot: Shot) {
+        scope = .any
+        upTo = shot.moment.takenAt + 1
+        show(shot.id)
     }
     func step(_ by: Int) {
         guard let id = open, let i = shots.firstIndex(where: { $0.id == id }), shots.indices.contains(i + by) else { return }

@@ -1,0 +1,420 @@
+import AfterimageEngine
+import AppKit
+import SwiftUI
+
+/// Where a day went: one sentence, one ribbon, a few rows. Sites stand beside apps.
+// AIDEV-NOTE: reads only what the activity log kept (`Engine::day`); nothing here looks at the screen.
+// AIDEV-NOTE: `showing`/`week` let afterimage-checks draw it without an engine call (see `day` in main.swift).
+public struct DayScreen: View {
+    public enum Mode: String, CaseIterable { case day = "Day", week = "Week" }
+
+    let engine: Engine
+    /// Open this picture in the library.
+    let open: (Shot) -> Void
+    let tracking: Bool
+
+    @State private var date: Date
+    @State private var mode: Mode
+    @State private var day: Day?
+    @State private var week: [Day]
+    @State private var chosen: Day?
+    @State private var selection: Range<Int64>?
+    @State private var lit: String?
+    @State private var expanded: Set<String> = []
+    @State private var all = false
+
+    public init(engine: Engine, tracking: Bool = true, date: Date = Date(), mode: Mode = .day, showing: Day? = nil, week: [Day] = [], open: @escaping (Shot) -> Void) {
+        self.engine = engine
+        self.open = open
+        self.tracking = tracking
+        _date = State(initialValue: date)
+        _mode = State(initialValue: mode)
+        _day = State(initialValue: showing)
+        _week = State(initialValue: week)
+    }
+
+    private var calendar: Calendar { Calendar.current }
+    private func ms(_ d: Date) -> Int64 { Int64(d.timeIntervalSince1970 * 1000) }
+    private var bounds: Range<Int64> {
+        if mode == .week, let w = calendar.dateInterval(of: .weekOfYear, for: date) { return ms(w.start)..<ms(w.end) }
+        let start = calendar.startOfDay(for: date)
+        return ms(start)..<ms(calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400))
+    }
+    /// What the sentence and the rows describe: the stretch dragged over, or the whole day or week.
+    private var shown: Day? { selection == nil ? day : chosen ?? day }
+    private var ranks: [String: Int] {
+        Dictionary(uniqueKeysWithValues: (day?.rows ?? []).prefix(DayPalette.colors.count).enumerated().map { ($1.key, $0) })
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            if let d = shown {
+                Text(DayWords.headline(d)).font(.title2).fontWeight(.medium).padding(.top, 14).textSelection(.enabled)
+                HStack(spacing: 10) {
+                    Text(DayWords.footnote(d, time: mode == .week && selection == nil ? nil : Self.clock)).foregroundStyle(.secondary)
+                    if let s = selection {
+                        Button { (selection, chosen) = (nil, nil) } label: {
+                            Label("\(Self.clock(s.lowerBound)) to \(Self.clock(s.upperBound))", systemImage: "xmark.circle.fill").labelStyle(.titleAndIcon)
+                        }
+                        .buttonStyle(.bordered).controlSize(.small).help("Show the whole day again")
+                    }
+                }
+                .padding(.top, 4).frame(minHeight: 22)
+            }
+            if let d = day {
+                Group {
+                    if mode == .day {
+                        let window = DayWords.window(d.spans, day: bounds)
+                        Ribbon(spans: d.spans, window: window, ranks: ranks, lit: lit, selection: selection, engine: engine, labels: true) { t in
+                            Task { if let s = try? await Task.detached(operation: { [engine] in try engine.shotNear(at: t) }).value { open(s) } }
+                        } select: { r in
+                            selection = r
+                            Task { chosen = try? await Task.detached { [engine] in try engine.day(from: r.lowerBound, to: r.upperBound) }.value }
+                        }
+                        .frame(height: 96)
+                    } else {
+                        weekRibbons
+                    }
+                }
+                .padding(.top, 22)
+                if d.spans.isEmpty {
+                    ContentUnavailableView(tracking ? "Nothing Recorded" : "The Log Is Off",
+                                           systemImage: tracking ? "moon.zzz" : "pause.circle",
+                                           description: Text(tracking ? "Afterimage wasn’t watching, or nobody was here." : "Turn on “Keep a log of the window in front” in Settings."))
+                        .frame(maxHeight: .infinity)
+                } else {
+                    rows(shown ?? d)
+                }
+            } else {
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 28).padding(.top, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .focusable().focusEffectDisabled()
+        .onKeyPress(.leftArrow) { step(-1); return .handled }
+        .onKeyPress(.rightArrow) { step(1); return .handled }
+        .onKeyPress(.escape) { (selection, chosen) = (nil, nil); return .handled }
+        .task(id: "\(bounds.lowerBound)-\(mode.rawValue)") {
+            (selection, chosen) = (nil, nil)
+            while !Task.isCancelled {
+                await load()
+                // A day still going on is looked at again; a past one doesn't change.
+                guard bounds.contains(ms(Date())) else { return }
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title).font(.largeTitle).fontWeight(.bold)
+            Spacer()
+            Picker("Show", selection: $mode) { ForEach(Mode.allCases, id: \.self) { Text($0.rawValue) } }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            ControlGroup {
+                Button("Earlier", systemImage: "chevron.left") { step(-1) }.help(mode == .day ? "The day before" : "The week before")
+                Button("Today") { date = Date() }.disabled(bounds.contains(ms(Date())))
+                Button("Later", systemImage: "chevron.right") { step(1) }.disabled(bounds.upperBound > ms(Date())).help(mode == .day ? "The day after" : "The week after")
+            }
+            .fixedSize()
+        }
+    }
+
+    private var title: String {
+        let start = Date(timeIntervalSince1970: Double(bounds.lowerBound) / 1000)
+        guard mode == .week else {
+            if calendar.isDateInToday(start) { return "Today" }
+            if calendar.isDateInYesterday(start) { return "Yesterday" }
+            return start.formatted(.dateTime.weekday(.wide).month(.wide).day())
+        }
+        let end = Date(timeIntervalSince1970: Double(bounds.upperBound - 1) / 1000)
+        return bounds.contains(ms(Date())) ? "This Week" : "\(start.formatted(.dateTime.month(.abbreviated).day())) to \(end.formatted(.dateTime.month(.abbreviated).day()))"
+    }
+
+    /// Seven days under one another on the same hours, so the shape of the week shows.
+    private var weekRibbons: some View {
+        let dayMs: Int64 = 86_400_000
+        let offsets = week.flatMap { d in d.spans.flatMap { [$0.start - d.from, $0.end - d.from] } }
+        let hour: Int64 = 3_600_000
+        let from = max(0, (offsets.min() ?? 9 * hour) / hour * hour), to = min(dayMs, ((offsets.max() ?? 17 * hour) + hour - 1) / hour * hour)
+        return VStack(spacing: 6) {
+            ForEach(Array(week.enumerated()), id: \.offset) { i, d in
+                let start = Date(timeIntervalSince1970: Double(d.from) / 1000)
+                HStack(alignment: .top, spacing: 12) {
+                    Text(start.formatted(.dateTime.weekday(.abbreviated).day())).foregroundStyle(calendar.isDateInToday(start) ? .primary : .secondary)
+                        .fontWeight(calendar.isDateInToday(start) ? .semibold : .regular).frame(width: 64, height: 31, alignment: .leading)
+                    Ribbon(spans: d.spans, window: (d.from + from)..<(d.from + max(to, from + hour)), ranks: ranks, lit: lit, selection: nil, engine: engine, labels: i == week.count - 1) { _ in
+                        (date, mode) = (start, .day)
+                    } select: { _ in (date, mode) = (start, .day) }
+                    .frame(height: i == week.count - 1 ? 59 : 31)
+                    Text(d.activeMs >= 60_000 ? DayWords.length(d.activeMs) : "").monospacedDigit().foregroundStyle(.secondary).frame(width: 70, height: 31, alignment: .trailing)
+                }
+                .help("Show \(start.formatted(.dateTime.weekday(.wide)))")
+            }
+        }
+    }
+
+    private func rows(_ d: Day) -> some View {
+        let most = all ? d.rows.count : 7
+        let rest = d.rows.dropFirst(most)
+        let top = max(d.rows.first?.ms ?? 1, 1)
+        return ScrollView {
+            VStack(spacing: 0) {
+                ForEach(d.rows.prefix(most), id: \.key) { r in
+                    DayRowView(row: r, color: DayPalette.color(ranks[r.key]), share: Double(r.ms) / Double(top), open: expanded.contains(r.key)) {
+                        if expanded.contains(r.key) { expanded.remove(r.key) } else { expanded.insert(r.key) }
+                    }
+                    .onHover { lit = $0 ? r.key : (lit == r.key ? nil : lit) }
+                }
+                if !rest.isEmpty {
+                    Button { all = true } label: {
+                        HStack {
+                            Text("\(rest.count) more").foregroundStyle(.secondary)
+                            Spacer()
+                            Text(DayWords.length(rest.map(\.ms).reduce(0, +))).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 9).padding(.leading, 46).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help("Show everything")
+                }
+            }
+            .padding(.vertical, 8)
+        }
+        .padding(.top, 14)
+    }
+
+    private func step(_ by: Int) {
+        guard let d = calendar.date(byAdding: mode == .day ? .day : .weekOfYear, value: by, to: date), by < 0 || ms(calendar.startOfDay(for: d)) <= ms(Date()) else { return }
+        date = d
+    }
+
+    private func load() async {
+        let b = bounds, weekly = mode == .week, dayMs: Int64 = 86_400_000
+        let got = await Task.detached { [engine] () -> (Day?, [Day]) in
+            let whole = try? engine.day(from: b.lowerBound, to: b.upperBound)
+            guard weekly else { return (whole, []) }
+            // Midnight to midnight by the clock on the wall would need the calendar; a week of equal days is close enough for a ribbon.
+            let days = stride(from: b.lowerBound, to: b.upperBound, by: Int(dayMs)).compactMap { try? engine.day(from: $0, to: min($0 + dayMs, b.upperBound)) }
+            return (whole, days)
+        }.value
+        guard b == bounds else { return }
+        (day, week) = got
+    }
+
+    static func clock(_ ms: Int64) -> String {
+        Date(timeIntervalSince1970: Double(ms) / 1000).formatted(date: .omitted, time: .shortened)
+    }
+}
+
+enum DayPalette {
+    static let colors: [Color] = [.blue, .orange, .green, .purple, .pink, .teal, .yellow]
+    /// The few biggest lines have a colour each; everything after them is one quiet grey.
+    static func color(_ rank: Int?) -> Color {
+        rank.flatMap { colors.indices.contains($0) ? colors[$0] : nil } ?? Color(nsColor: .tertiaryLabelColor)
+    }
+}
+
+/// One day as a band of colour. Hover for the picture of that minute, click to open it, drag to add a stretch up.
+struct Ribbon: View {
+    let spans: [ActivitySpan]
+    let window: Range<Int64>
+    let ranks: [String: Int]
+    let lit: String?
+    let selection: Range<Int64>?
+    let engine: Engine
+    /// Hours written underneath.
+    let labels: Bool
+    let click: (Int64) -> Void
+    let select: (Range<Int64>) -> Void
+
+    @State private var hover: CGFloat?
+    @State private var drag: (from: CGFloat, to: CGFloat)?
+    @State private var near: (minute: Int64, image: NSImage?)?
+
+    private let band: CGFloat = 26
+    /// Room above the band for the line that marks a call.
+    private let top: CGFloat = 5
+
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, height = labels ? max(g.size.height - 28, band) : g.size.height
+            let x = { (t: Int64) in CGFloat(Double(t - window.lowerBound) / Double(max(window.upperBound - window.lowerBound, 1))) * w }
+            ZStack(alignment: .topLeading) {
+                Canvas { c, size in
+                    let shape = Path(roundedRect: CGRect(x: 0, y: top, width: size.width, height: height - top), cornerRadius: 7)
+                    c.fill(shape, with: .color(Color(nsColor: .quaternaryLabelColor).opacity(0.35)))
+                    // In a call: a line above the stretch.
+                    for s in spans where s.call {
+                        let a = max(x(s.start), 0), b = min(max(x(s.end), a + 1), size.width)
+                        c.fill(Path(roundedRect: CGRect(x: a, y: 0, width: b - a, height: 2.5), cornerRadius: 1.25), with: .color(Color(nsColor: .labelColor).opacity(0.75)))
+                    }
+                    c.clip(to: shape)
+                    for s in spans {
+                        let a = max(x(s.start), 0), b = min(max(x(s.end), a + 1), size.width)
+                        let r = CGRect(x: a, y: top, width: b - a, height: height - top)
+                        let key = DayWords.rowKey(s)
+                        let dim = lit != nil && lit != key
+                        if s.privateTime {
+                            c.fill(Path(r), with: .color(Color(nsColor: .secondaryLabelColor).opacity(dim ? 0.08 : 0.22)))
+                            // Hatched: something was there, and it isn't said what.
+                            var lines = Path()
+                            var at = a - (height - top)
+                            while at < b {
+                                lines.move(to: CGPoint(x: at, y: height))
+                                lines.addLine(to: CGPoint(x: at + height - top, y: top))
+                                at += 6
+                            }
+                            c.drawLayer { l in
+                                l.clip(to: Path(r))
+                                l.stroke(lines, with: .color(Color(nsColor: .secondaryLabelColor).opacity(dim ? 0.15 : 0.45)), lineWidth: 1)
+                            }
+                        } else {
+                            c.fill(Path(r), with: .color(DayPalette.color(ranks[key]).opacity(dim ? 0.18 : 1)))
+                        }
+                    }
+                    if let s = selection ?? drag.map({ DayWords.moment(x: min($0.from, $0.to), width: w, window: window)..<DayWords.moment(x: max($0.from, $0.to), width: w, window: window) }) {
+                        let r = CGRect(x: x(s.lowerBound), y: top, width: max(x(s.upperBound) - x(s.lowerBound), 1), height: height - top)
+                        c.fill(Path(r), with: .color(.accentColor.opacity(0.25)))
+                        c.stroke(Path(r.insetBy(dx: 0.5, dy: 0.5)), with: .color(.accentColor), lineWidth: 1.5)
+                    }
+                }
+                .frame(height: height)
+                if let h = hover, drag == nil { Rectangle().fill(Color.primary.opacity(0.7)).frame(width: 1, height: height + 4).offset(x: h, y: top - 2) }
+                if labels { hours(width: w, x: x).offset(y: height + 6) }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { p in
+                switch p {
+                case .active(let at): hover = min(max(at.x, 0), w)
+                case .ended: hover = nil
+                }
+            }
+            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                if abs(v.translation.width) > 4 { drag = (v.startLocation.x, v.location.x) }
+            }.onEnded { v in
+                defer { drag = nil }
+                guard let d = drag else { return click(DayWords.moment(x: v.location.x, width: w, window: window)) }
+                let a = DayWords.moment(x: min(d.from, d.to), width: w, window: window), b = DayWords.moment(x: max(d.from, d.to), width: w, window: window)
+                if b - a >= 60_000 { select(a..<b) }
+            })
+            .overlay(alignment: .topLeading) {
+                if let h = hover, drag == nil, labels {
+                    let t = DayWords.moment(x: h, width: w, window: window)
+                    HoverCard(time: t, span: DayWords.span(at: t, in: spans), image: near?.minute == t / 60_000 ? near?.image : nil)
+                        .fixedSize()
+                        .alignmentGuide(.leading) { d in -min(max(h - d.width / 2, 0), max(w - d.width, 0)) }
+                        .alignmentGuide(.top) { d in d.height + 6 - top }
+                        .allowsHitTesting(false)
+                        .task(id: t / 60_000) {
+                            // A moment's rest before asking: the pointer is usually on its way somewhere.
+                            try? await Task.sleep(for: .milliseconds(120))
+                            guard !Task.isCancelled else { return }
+                            let image = await Task.detached { [engine] () -> NSImage? in
+                                guard let s = try? engine.shotNear(at: t) else { return nil }
+                                return NSImage(contentsOfFile: s.thumbPath)
+                            }.value
+                            if !Task.isCancelled { near = (t / 60_000, image) }
+                        }
+                }
+            }
+        }
+    }
+
+    private func hours(width: CGFloat, x: @escaping (Int64) -> CGFloat) -> some View {
+        let hour: Int64 = 3_600_000
+        let count = Int((window.upperBound - window.lowerBound) / hour)
+        // As many labels as fit without touching.
+        let every = max(1, Int((Double(count) / max(Double(width) / 72, 1)).rounded(.up)))
+        return ZStack(alignment: .topLeading) {
+            ForEach(Array(stride(from: 0, through: count, by: every)), id: \.self) { i in
+                let t = window.lowerBound + Int64(i) * hour
+                Text(Date(timeIntervalSince1970: Double(t) / 1000).formatted(.dateTime.hour()))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize()
+                    .alignmentGuide(.leading) { d in -(i == 0 ? 0 : min(x(t) - d.width / 2, width - d.width)) }
+            }
+        }
+        .frame(width: width, alignment: .topLeading)
+    }
+}
+
+/// What was in front at the minute under the pointer, with the picture nearest it.
+struct HoverCard: View {
+    let time: Int64
+    let span: ActivitySpan?
+    let image: NSImage?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if let i = image {
+                Image(nsImage: i).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: 220, maxHeight: 130).clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(DayScreen.clock(time)).font(.caption).foregroundStyle(.secondary)
+                if let s = span {
+                    Text(s.privateTime ? "Private" : s.url.isEmpty ? s.app : s.url).fontWeight(.semibold)
+                    if !s.title.isEmpty { Text(s.title).font(.callout).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: 240, alignment: .leading) }
+                    Text(DayWords.length(s.end - s.start) + (s.call ? " · in a call" : "")).font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("Away").fontWeight(.semibold)
+                }
+            }
+        }
+        .padding(10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 3)
+    }
+}
+
+struct DayRowView: View {
+    let row: DayRow
+    let color: Color
+    /// Of the longest row.
+    let share: Double
+    let open: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button(action: toggle) {
+                HStack(spacing: 12) {
+                    RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 4, height: 24)
+                    icon.frame(width: 22, height: 22)
+                    Text(row.name).fontWeight(.medium).lineLimit(1)
+                    if !row.titles.isEmpty { Image(systemName: "chevron.right").font(.caption2).fontWeight(.bold).foregroundStyle(.tertiary).rotationEffect(.degrees(open ? 90 : 0)) }
+                    Spacer(minLength: 16)
+                    GeometryReader { g in
+                        Capsule().fill(color.opacity(0.85)).frame(width: max(g.size.width * share, 3), height: 6).frame(maxHeight: .infinity, alignment: .center)
+                    }
+                    .frame(width: 220, height: 24)
+                    Text(DayWords.length(row.ms)).monospacedDigit().frame(width: 76, alignment: .trailing)
+                }
+                .padding(.vertical, 7).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(row.titles.isEmpty)
+            if open {
+                ForEach(row.titles, id: \.title) { t in
+                    HStack {
+                        Text(t.title).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 16)
+                        Text(DayWords.length(t.ms)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    .font(.callout).padding(.leading, 50).padding(.vertical, 3)
+                }
+            }
+            Divider().padding(.leading, 50)
+        }
+    }
+
+    @ViewBuilder private var icon: some View {
+        if row.site {
+            Image(systemName: "globe").resizable().scaledToFit().foregroundStyle(color).padding(2)
+        } else if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: row.bundleId) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: u.path)).resizable()
+        } else {
+            Image(systemName: "app.dashed").resizable().scaledToFit().foregroundStyle(.secondary).padding(2)
+        }
+    }
+}

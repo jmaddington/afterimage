@@ -88,6 +88,22 @@ turned off. A picture you mark Keep is not removed automatically and does not co
 delete pictures, or Forget the last 10 minutes, the last hour, today, or everything, which also drops captures
 still waiting in memory or in the encrypted waiting folder.
 
+## Where the day went
+
+Besides pictures, Afterimage keeps a log of which window was in front and for how long. **Day** in the sidebar shows
+it: one sentence, one ribbon for the whole day, and a short list where a website stands beside apps (github.com is a
+line of its own, not part of "Chrome"). Hover over the ribbon for the picture from that minute, click to open it,
+drag across a stretch to add it up; Week puts seven days under one another.
+
+- For a browser, only the site's name is kept, never the rest of the address, and nothing at all if any of the
+  browser's windows is private, shows a site you excluded or a password manager, or couldn't be read. The name is kept
+  even when the page itself was left out of the pictures because of a password field.
+- You count as away after two minutes without a key or the pointer (changeable), unless a call is on (a camera is on,
+  or an app is using the microphone) or the window in front is playing video. Apps that always listen, such as a
+  dictation tool, can be listed in Settings so they aren't taken for a call. Afterimage only asks macOS whether a
+  microphone or camera is in use; it never opens either.
+- Excluded apps appear as private time, with no name. Forget and the retention limit remove the log with the pictures.
+
 ## Browser extension
 
 The extension tells the app where password, card and account fields are on a page, so that only those are frosted

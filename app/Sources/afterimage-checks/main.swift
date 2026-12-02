@@ -6,6 +6,10 @@ import Foundation
 
 let args = CommandLine.arguments
 // presence: who is using a microphone, whether a camera is on, and what is keeping the display awake, as the activity log sees it.
+if args.count == 4, args[1] == "day" {
+    try MainActor.assumeIsolated { try dayShot(dir: args[2], out: args[3]) }
+    exit(0)
+}
 if args.count == 2, args[1] == "presence" {
     let t = Date()
     let (mic, cam, awake) = (Presence.micUsers(), Presence.cameraOn(), Presence.keepingAwake())
