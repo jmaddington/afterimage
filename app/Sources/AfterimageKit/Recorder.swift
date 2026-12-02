@@ -27,6 +27,7 @@ import Observation
     private let activityQueue = DispatchQueue(label: "afterimage.activity", qos: .utility)
     private var lastActivity = Date.distantPast
     private var logging = false
+    private let memory = ActivityMemory()
     private var pausedUntil: Date?
     private var asleep = false
     private var resumeAfter = Date.distantPast
@@ -220,25 +221,50 @@ import Observation
     }
 
     /// Once a second while watching: which window is in front and what else is open. The engine applies the privacy rules.
+    // AIDEV-NOTE: everything slow (who holds the microphone, the browser's accessibility tree) happens on activityQueue.
     private func logActivity() {
         guard settings.trackActivity else { return stopActivity() }
         guard Date().timeIntervalSince(lastActivity) >= 1 else { return }
         lastActivity = Date()
-        // Nobody at the keyboard for two minutes: the stretch ends where they left it.
-        if Session.idleSeconds > 120 { return stopActivity() }
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return stopActivity() }
         let all = OnScreenWindow.all().filter { $0.layer == 0 && $0.alpha > 0 && $0.bounds.width > 160 && $0.bounds.height > 160 }
         let names = Dictionary(NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, ($0.localizedName ?? "", $0.bundleIdentifier ?? "")) }, uniquingKeysWith: { a, _ in a })
         let front = OnScreenWindow.front(of: app.processIdentifier, in: all)
         func open(_ w: OnScreenWindow) -> OpenWindow { OpenWindow(app: names[w.pid]?.0 ?? "", bundleId: names[w.pid]?.1 ?? "", title: w.title) }
-        let sample = ActivitySample(
+        var sample = ActivitySample(
             at: Int64(Date().timeIntervalSince1970 * 1000),
             front: OpenWindow(app: app.localizedName ?? "", bundleId: app.bundleIdentifier ?? "", title: front?.title ?? ""),
             titleOk: front.map { approved == Approval(window: $0.id, title: TriggerPolicy.stableTitle($0.title), rules: settings.exclusions) } ?? false,
             others: all.filter { $0.id != front?.id && $0.pid != getpid() }.map(open))
         logging = true
-        let ex = settings.exclusions
-        activityQueue.async { [engine] in
+        let ex = settings.exclusions, pid = app.processIdentifier, idle = Session.idleSeconds
+        let (minutes, camera, ignoring) = (settings.awayMinutes, settings.cameraMeansCall, settings.alwaysListening)
+        activityQueue.async { [engine, memory] in
+            let now = Date()
+            if now.timeIntervalSince(memory.checked) >= 5 {
+                memory.checked = now
+                memory.call = Presence.inCall(camera: camera && Presence.cameraOn(), mic: Presence.micUsers(), ignoring: ignoring)
+                memory.awake = Presence.keepingAwake()
+            }
+            // Nobody at the keyboard, no call, nothing playing in front: the stretch ends where they left it.
+            guard Presence.here(idleSeconds: idle, minutes: minutes, call: memory.call, videoInFront: memory.awake.contains(pid)) else {
+                if memory.going { engine.endActivity() }
+                memory.going = false
+                return
+            }
+            sample.call = memory.call
+            if isBrowser(bundleId: sample.front.bundleId), let w = front {
+                // Read again when the window or its title changes, and now and then besides: a page can change under one title.
+                let title = TriggerPolicy.stableTitle(w.title)
+                if memory.page.map({ $0.window != w.id || $0.title != title || now.timeIntervalSince($0.at) > 15 }) ?? true {
+                    let r = Accessibility.read(pid: pid, visible: all, budget: 0.6)
+                    memory.page = (w.id, title, now, r.complete ? r.windows : [], r.focusedURL ?? "")
+                }
+                (sample.pages, sample.pageUrl) = (memory.page?.windows ?? [], memory.page?.url ?? "")
+            } else {
+                memory.page = nil
+            }
+            memory.going = true
             do { try engine.noteActivity(ex: ex, sample: sample) } catch { NSLog("activity not recorded: %@ [AIMG-ACTIVITY]", error.localizedDescription) }
         }
     }
@@ -246,6 +272,9 @@ import Observation
     private func stopActivity() {
         guard logging else { return }
         logging = false
-        activityQueue.async { [engine] in engine.endActivity() }
+        activityQueue.async { [engine, memory] in
+            engine.endActivity()
+            memory.going = false
+        }
     }
 }

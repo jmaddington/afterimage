@@ -47,4 +47,19 @@ struct LibraryKeysTests {
         let a = try #require((j["mcpServers"] as? [String: Any])?["afterimage"] as? [String: Any])
         #expect(a["url"] as? String == "http://100.72.164.86:4319/mcp")
     }
+
+    @Test func aCallOrAVideoInFrontCountsAsBeingHere() {
+        // Still for ten minutes with a two-minute limit: away, unless in a call or watching something.
+        #expect(Presence.here(idleSeconds: 60, minutes: 2, call: false, videoInFront: false))
+        #expect(!Presence.here(idleSeconds: 600, minutes: 2, call: false, videoInFront: false))
+        #expect(Presence.here(idleSeconds: 600, minutes: 15, call: false, videoInFront: false))
+        #expect(Presence.here(idleSeconds: 600, minutes: 2, call: true, videoInFront: false))
+        #expect(Presence.here(idleSeconds: 600, minutes: 2, call: false, videoInFront: true))
+        // A camera is a call. A microphone is, unless what holds it always listens, has no name, or was named by the person.
+        #expect(Presence.inCall(camera: true, mic: [], ignoring: []))
+        #expect(Presence.inCall(camera: false, mic: ["us.zoom.xos"], ignoring: []))
+        #expect(!Presence.inCall(camera: false, mic: ["", "com.apple.corespeechd", "com.apple.siri.helper"], ignoring: []))
+        #expect(!Presence.inCall(camera: false, mic: ["com.example.Notetaker"], ignoring: ["com.example.notetaker"]))
+        #expect(Presence.inCall(camera: false, mic: ["com.example.Notetaker", "com.google.Chrome.helper"], ignoring: ["com.example.notetaker"]))
+    }
 }

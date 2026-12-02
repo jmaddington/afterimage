@@ -512,29 +512,33 @@ pub fn hide_browser(ex: &Exclusions, bundle_id: &str, windows: &[BrowserWindow],
     found.or((evasive || unreadable && ex.unreadable_browsers).then_some(HideReason::Unreadable))
 }
 
-/// The site a browser window is showing, for the activity log: its host and nothing else of the address. None when
-/// the window is private, a page in it falls under a site rule or is a password manager's, or anything is in doubt.
-// AIDEV-NOTE: privacy-critical. Stricter than `hide_browser`: any doubt is "no site", whatever `unreadable_browsers` says.
+/// The site the browser in front is showing, for the activity log: its host and nothing else of the address. None
+/// when any of its windows is private, any page in them falls under a site rule or is a password manager's, or
+/// anything is in doubt. `windows`: every window of that browser that could be read; `front`: the address in front.
+// AIDEV-NOTE: privacy-critical. Stricter than `hide_browser`: any doubt is "no site", whatever `unreadable_browsers` says,
+// AIDEV-NOTE: and like it, one offending window silences the whole browser (which window is in front is only a guess).
 // AIDEV-NOTE: A secret field on the page doesn't stop it (owner's choice, 2026-12-02): the host is kept even when the
-// AIDEV-NOTE: picture isn't taken. `front` must be one of the addresses read from this very window.
-pub fn site_of(ex: &Exclusions, bundle_id: &str, w: &BrowserWindow, front: &str) -> Option<String> {
+// AIDEV-NOTE: picture isn't taken. `front` must be one of the addresses read from these windows.
+pub fn site_of(ex: &Exclusions, bundle_id: &str, windows: &[BrowserWindow], front: &str) -> Option<String> {
     let f = family(bundle_id)?;
     if ex.tor && is_tor(bundle_id) {
         return None;
     }
-    // Private windows are told by their controls: none read is none ruled out.
-    if ex.private_windows && (is_private(f, w) || w.control_labels.iter().chain(&w.field_descriptions).all(|l| l.trim().is_empty())) {
-        return None;
-    }
     let rules: Vec<Rule> = ex.sites.iter().filter_map(|s| Rule::parse(s)).collect();
-    for raw in &w.urls {
-        let u = url::Url::parse(raw).ok()?;
-        let (all, complete) = layers(&u);
-        if !complete || all.iter().any(|u| ex.password_managers && manager_url(u, w.title.as_deref().unwrap_or("")) || rules.iter().any(|r| r.matches(u))) {
+    for w in windows {
+        // Private windows are told by their controls: none read is none ruled out.
+        if ex.private_windows && (is_private(f, w) || w.control_labels.iter().chain(&w.field_descriptions).all(|l| l.trim().is_empty())) {
             return None;
         }
+        for raw in &w.urls {
+            let u = url::Url::parse(raw).ok()?;
+            let (all, complete) = layers(&u);
+            if !complete || all.iter().any(|u| ex.password_managers && manager_url(u, w.title.as_deref().unwrap_or("")) || rules.iter().any(|r| r.matches(u))) {
+                return None;
+            }
+        }
     }
-    if !w.urls.iter().any(|u| u == front) {
+    if !windows.iter().any(|w| w.urls.iter().any(|u| u == front)) {
         return None;
     }
     let u = url::Url::parse(front).ok()?;
@@ -570,7 +574,7 @@ mod tests {
 
     #[test]
     fn the_activity_log_gets_a_sites_name_and_only_when_nothing_is_in_doubt() {
-        let site = |e: &Exclusions, url: &str| site_of(e, CHROME, &win(url), url);
+        let site = |e: &Exclusions, url: &str| site_of(e, CHROME, &[win(url)], url);
         assert_eq!(site(&ex(), "https://www.GitHub.com/acme/shop/pull/27?token=abc#x").as_deref(), Some("github.com"));
         assert_eq!(site(&ex(), "http://localhost:3000/admin").as_deref(), Some("localhost"));
         // Not a site: the browser's own pages, files, and anything that isn't an address.
@@ -582,19 +586,20 @@ mod tests {
         assert_eq!(site(&ex(), "https://vault.bitwarden.com/#/vault"), None);
         let mut two = win("https://news.example.com/");
         two.urls.push("https://secure.chase.com/popup".into());
-        assert_eq!(site_of(&sites(&["chase.com"]), CHROME, &two, "https://news.example.com/"), None);
-        assert_eq!(site_of(&ex(), CHROME, &two, "https://news.example.com/").as_deref(), Some("news.example.com"));
-        // A private window, or one whose controls couldn't be read to tell.
+        assert_eq!(site_of(&sites(&["chase.com"]), CHROME, &[two.clone()], "https://news.example.com/"), None);
+        assert_eq!(site_of(&ex(), CHROME, &[two], "https://news.example.com/").as_deref(), Some("news.example.com"));
+        // A private window anywhere in the browser, or a window whose controls couldn't be read to tell.
+        assert_eq!(site_of(&ex(), CHROME, &[], "https://example.com/"), None);
         let mut private = win("https://example.com/");
         private.title = Some("Example - Google Chrome (Incognito)".into());
-        assert_eq!(site_of(&ex(), CHROME, &private, "https://example.com/"), None);
+        assert_eq!(site_of(&ex(), CHROME, &[win("https://example.com/"), private], "https://example.com/"), None);
         let mut blind = win("https://example.com/");
         blind.control_labels.clear();
-        assert_eq!(site_of(&ex(), CHROME, &blind, "https://example.com/"), None);
+        assert_eq!(site_of(&ex(), CHROME, &[blind], "https://example.com/"), None);
         // The address must be one read from this window, and the app a browser.
-        assert_eq!(site_of(&ex(), CHROME, &win("https://a.example/"), "https://b.example/"), None);
-        assert_eq!(site_of(&ex(), "com.apple.dt.Xcode", &win("https://a.example/"), "https://a.example/"), None);
-        assert_eq!(site_of(&ex(), "org.torproject.torbrowser", &win("https://a.example/"), "https://a.example/"), None);
+        assert_eq!(site_of(&ex(), CHROME, &[win("https://a.example/")], "https://b.example/"), None);
+        assert_eq!(site_of(&ex(), "com.apple.dt.Xcode", &[win("https://a.example/")], "https://a.example/"), None);
+        assert_eq!(site_of(&ex(), "org.torproject.torbrowser", &[win("https://a.example/")], "https://a.example/"), None);
     }
 
     #[test]

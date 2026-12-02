@@ -25,11 +25,12 @@ pub struct ActivitySample {
     pub title_ok: bool,
     /// Every other window on screen.
     pub others: Vec<OpenWindow>,
-    /// The window in front as accessibility read it, when it is a browser's: its pages and the controls that tell a
-    /// private window. Only the site's name is ever kept from it (`privacy::site_of`).
-    #[uniffi(default = None)]
-    pub page: Option<BrowserWindow>,
-    /// The address of the page in front in that window.
+    /// When a browser is in front: its windows as accessibility read them, all of them, with their pages and the
+    /// controls that tell a private window. Empty when anything couldn't be read. Only the site's name is ever kept
+    /// (`privacy::site_of`).
+    #[uniffi(default = [])]
+    pub pages: Vec<BrowserWindow>,
+    /// The address of the page in front.
     #[uniffi(default = "")]
     pub page_url: String,
     /// A microphone or camera was in use: the person is in a call, however still the keyboard.
@@ -173,7 +174,7 @@ pub fn describe(ex: &Exclusions, s: &ActivitySample, cleared: &dyn Fn(u64) -> Op
     others.truncate(MAX_OTHERS);
     match allowed(ex, &s.front, s.title_ok, cleared) {
         Some(f) => {
-            let site = s.page.as_ref().and_then(|p| site_of(ex, &s.front.bundle_id, p, &s.page_url)).unwrap_or_default();
+            let site = site_of(ex, &s.front.bundle_id, &s.pages, &s.page_url).unwrap_or_default();
             let mut k = key(&s.front.bundle_id, &s.front.title);
             // Another site in the same window is another stretch, even under the same title.
             if !site.is_empty() {
@@ -257,7 +258,7 @@ mod tests {
     #[test]
     fn a_browser_in_front_is_recorded_with_its_site_and_a_call_as_a_call() {
         let page = |url: &str| BrowserWindow { title: Some("Pull requests".into()), urls: vec![url.into()], control_labels: vec!["Reload".into()], ..Default::default() };
-        let chrome = |url: &str| ActivitySample { at: 1, front: w("Google Chrome", "com.google.Chrome", "Pull requests"), page: Some(page(url)), page_url: url.into(), ..Default::default() };
+        let chrome = |url: &str| ActivitySample { at: 1, front: w("Google Chrome", "com.google.Chrome", "Pull requests"), pages: vec![page(url)], page_url: url.into(), ..Default::default() };
         let (s, k) = describe(&ex(), &chrome("https://github.com/acme/shop/pulls?q=secret"), &none);
         // The site's name without the picture's check; the title still waits for it.
         assert_eq!((s.url.as_str(), s.title.as_str(), s.call), ("github.com", "", false));

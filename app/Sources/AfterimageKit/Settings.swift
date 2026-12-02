@@ -14,6 +14,12 @@ import Observation
     public var interval: Int { didSet { save("interval", interval) } }
     /// Keep a log of which window is in front and what else is open.
     public var trackActivity: Bool { didSet { save("trackActivity", trackActivity) } }
+    /// Minutes without a key or the pointer before the log counts the person as away. A call or a video in front overrides it.
+    public var awayMinutes: Int { didSet { save("awayMinutes", awayMinutes) } }
+    /// A camera being on counts as being in a call.
+    public var cameraMeansCall: Bool { didSet { save("cameraMeansCall", cameraMeansCall) } }
+    /// Apps (bundle ids) that hold the microphone all the time: their listening is no sign of a call.
+    public var alwaysListening: [String] { didSet { save("alwaysListening", alwaysListening) } }
     public var allDisplays: Bool { didSet { save("allDisplays", allDisplays) } }
     /// Photograph each window on its own, covered or not, instead of the whole display. Off unless chosen.
     public var windowsSeparately: Bool { didSet { save("windowsSeparately", windowsSeparately) } }
@@ -82,6 +88,9 @@ import Observation
         onTab = get("onTab", true)
         interval = get("interval", 120)
         trackActivity = get("trackActivity", true)
+        awayMinutes = get("awayMinutes", 2)
+        cameraMeansCall = get("cameraMeansCall", true)
+        alwaysListening = get("alwaysListening", [String]())
         allDisplays = get("allDisplays", false)
         windowsSeparately = get("windowsSeparately", false)
         overviewSeconds = get("overviewSeconds", 60)
