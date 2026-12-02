@@ -63,7 +63,7 @@ pub struct DayRow {
     /// "site:<host>" or "app:<bundle id>": the same for the same thing on any day.
     pub key: String,
     pub name: String,
-    /// The app, or the browser the site was mostly seen in.
+    /// The app, or the browser the site was first seen in.
     pub bundle_id: String,
     pub site: bool,
     pub ms: i64,

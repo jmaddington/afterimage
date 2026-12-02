@@ -530,10 +530,14 @@ pub fn site_of(ex: &Exclusions, bundle_id: &str, windows: &[BrowserWindow], fron
         if ex.private_windows && (is_private(f, w) || w.control_labels.iter().chain(&w.field_descriptions).all(|l| l.trim().is_empty())) {
             return None;
         }
+        // A window with no address read, or one that says nothing of the page inside it, could be showing anything.
+        if w.urls.is_empty() {
+            return None;
+        }
         for raw in &w.urls {
             let u = url::Url::parse(raw).ok()?;
             let (all, complete) = layers(&u);
-            if !complete || all.iter().any(|u| ex.password_managers && manager_url(u, w.title.as_deref().unwrap_or("")) || rules.iter().any(|r| r.matches(u))) {
+            if !complete || opaque(&u, all.len() > 1) || all.iter().any(|u| ex.password_managers && manager_url(u, w.title.as_deref().unwrap_or("")) || rules.iter().any(|r| r.matches(u))) {
                 return None;
             }
         }
@@ -596,6 +600,15 @@ mod tests {
         let mut blind = win("https://example.com/");
         blind.control_labels.clear();
         assert_eq!(site_of(&ex(), CHROME, &[blind], "https://example.com/"), None);
+        // Another window that couldn't be made out: no address, a blank page, one accessibility couldn't name.
+        for other in ["about:blank", "unknown:", "data:text/html,hi"] {
+            assert_eq!(site_of(&ex(), CHROME, &[win("https://a.example/"), win(other)], "https://a.example/"), None, "{other}");
+        }
+        let mut bare = win("https://a.example/");
+        bare.urls.clear();
+        assert_eq!(site_of(&ex(), CHROME, &[win("https://a.example/"), bare], "https://a.example/"), None);
+        // The browser's own pages beside it are no doubt at all.
+        assert_eq!(site_of(&ex(), CHROME, &[win("https://a.example/"), win("chrome://newtab/")], "https://a.example/").as_deref(), Some("a.example"));
         // The address must be one read from this window, and the app a browser.
         assert_eq!(site_of(&ex(), CHROME, &[win("https://a.example/")], "https://b.example/"), None);
         assert_eq!(site_of(&ex(), "com.apple.dt.Xcode", &[win("https://a.example/")], "https://a.example/"), None);

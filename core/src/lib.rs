@@ -596,7 +596,7 @@ impl Engine {
 
     /// Where the time between two moments went: by app and by site, with the stretches themselves.
     pub fn day(&self, from: i64, to: i64) -> Result<Day, EngineError> {
-        Ok(activity::summarize(self.s.activity(from, to)?, from, to))
+        Ok(activity::summarize(self.s.activity_upto(from, to, 200_000)?, from, to))
     }
 
     /// The picture nearest a moment, if one was taken within five minutes of it.
@@ -839,8 +839,13 @@ fn take(t: &lm::Tape) -> Vec<lm::Call> {
 impl Shared {
     /// Stretches overlapping the range, the one still going included up to now.
     fn activity(&self, from: i64, to: i64) -> Result<Vec<ActivitySpan>, EngineError> {
+        self.activity_upto(from, to, 5000)
+    }
+
+    /// `most`: how many stretches at most. A week summed up needs them all; a list for reading doesn't.
+    fn activity_upto(&self, from: i64, to: i64, most: u32) -> Result<Vec<ActivitySpan>, EngineError> {
         let doing = lock(&self.now_doing).as_ref().map(|d| d.span.clone());
-        let mut spans = lock(&self.store).activity_list(from, to, 5000)?;
+        let mut spans = lock(&self.store).activity_list(from, to, most)?;
         if let Some(cur) = doing {
             if let Some(s) = spans.iter_mut().find(|s| s.id == cur.id) {
                 s.end = s.end.max(cur.end);
