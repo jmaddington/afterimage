@@ -17,7 +17,7 @@ mod waiting;
 mod windows;
 
 pub use detect::{Rect, SecretKind, TextLine, Token};
-pub use activity::{ActivitySample, ActivitySpan, OpenWindow};
+pub use activity::{ActivitySample, ActivitySpan, Day, DayRow, DayTitle, OpenWindow};
 pub use lm::ModelInfo;
 pub use pages::{Cover, PageArea, PageHint, PagePlan, plan_page};
 pub use privacy::*;
@@ -555,7 +555,7 @@ impl Engine {
             Some(d) if sample.at < d.span.end => {}
             // The same window still, and its title hasn't been withdrawn: stretch it. Written down every quarter
             // minute, so little is lost if the app dies.
-            Some(d) if d.key == key && d.span.private_time == span.private_time && near(d)
+            Some(d) if d.key == key && d.span.private_time == span.private_time && d.span.call == span.call && near(d)
                 && (d.span.title == span.title || span.title.is_empty() == d.span.title.is_empty() || d.span.title.is_empty() && activity::may_retitle(&span.bundle_id)) => {
                 d.span.end = sample.at;
                 let retitle = d.span.title.is_empty() && !span.title.is_empty();
@@ -592,6 +592,16 @@ impl Engine {
 
     pub fn activity(&self, from: i64, to: i64) -> Result<Vec<ActivitySpan>, EngineError> {
         self.s.activity(from, to)
+    }
+
+    /// Where the time between two moments went: by app and by site, with the stretches themselves.
+    pub fn day(&self, from: i64, to: i64) -> Result<Day, EngineError> {
+        Ok(activity::summarize(self.s.activity(from, to)?, from, to))
+    }
+
+    /// The picture nearest a moment, if one was taken within five minutes of it.
+    pub fn shot_near(&self, at: i64) -> Result<Option<Shot>, EngineError> {
+        Ok(lock(&self.s.store).shot_near(at, 300_000)?)
     }
 
     /// Let an AI agent read the library (never change it). Returns the port in use.
@@ -3604,6 +3614,30 @@ mod tests {
         assert_eq!(c(DescribeDetail::Custom).context(), 16_384);
         assert_eq!(lm::Detail { text_chars: 40_000, ..custom }.context(), 32_768);
         assert_eq!(c(DescribeDetail::Both).details(), (lm::Detail::BRIEF, Some(lm::Detail::DETAILED)));
+    }
+
+    #[test]
+    fn a_day_adds_up_what_was_in_front_and_finds_the_picture_nearest_a_moment() {
+        let d = tempfile::tempdir().unwrap();
+        let e = Engine::new(d.path().to_string_lossy().into(), config(false), Arc::new(FakeHost(Default::default()))).unwrap();
+        let ex = Exclusions::default();
+        let at = |secs: i64, call: bool| ActivitySample { at: 1_000_000 + secs * 1000, front: OpenWindow { app: "Zoom".into(), bundle_id: "us.zoom".into(), title: "Standup".into() }, call, ..Default::default() };
+        // Ten seconds alone, twenty in a call, ten after: the call is its own stretch.
+        for (secs, call) in [(0, false), (10, true), (20, true), (30, false), (40, false)] {
+            e.note_activity(ex.clone(), at(secs, call)).unwrap();
+        }
+        let day = e.day(1_000_000, 1_040_000).unwrap();
+        assert_eq!((day.active_ms, day.call_ms, day.spans.len(), day.rows.len(), day.rows[0].ms), (40_000, 20_000, 3, 1, 40_000));
+        // The nearest picture within five minutes, and never one of a window that was behind.
+        for (t, key, front) in [(1_000_000, "", false), (1_050_000, "w1", false), (1_200_000, "w2", true)] {
+            let mut f = frame(t);
+            (f.moment.window_key, f.moment.window_front, f.display_key) = (key.into(), front, format!("d{t}"));
+            e.ingest(f);
+        }
+        wait(|| e.stats().unwrap().count == 3);
+        let near = |t: i64| e.shot_near(t).unwrap().map(|s| s.moment.taken_at);
+        assert_eq!((near(1_060_000), near(1_150_000), near(1_600_000)), (Some(1_000_000), Some(1_200_000), None));
+        e.shutdown();
     }
 
     #[test]

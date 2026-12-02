@@ -338,6 +338,11 @@ impl Store {
                 db.execute_batch(&format!("ALTER TABLE shots ADD COLUMN {col} TEXT;"))?;
             }
         }
+        // AIDEV-NOTE: `activity.call` (0.1.21): a microphone or camera was in use. `activity.url` holds the site's host only.
+        let has: bool = db.query_row("SELECT COUNT(*) FROM pragma_table_info('activity') WHERE name='call'", [], |r| r.get::<_, i64>(0))? > 0;
+        if !has {
+            db.execute_batch("ALTER TABLE activity ADD COLUMN call INTEGER NOT NULL DEFAULT 0;")?;
+        }
         let _ = std::fs::set_permissions(root.join("index.sqlite"), std::fs::Permissions::from_mode(0o600));
         Ok(Self { db, root: root.to_owned() })
     }
@@ -601,8 +606,8 @@ impl Store {
     }
 
     pub fn activity_open(&self, a: &ActivitySpan) -> Res<i64> {
-        self.db.execute("INSERT INTO activity(start,end,app,bundle_id,title,url,private_time,others) VALUES(?,?,?,?,?,?,?,?)",
-            params![a.start, a.end, a.app, a.bundle_id, a.title, a.url, a.private_time, serde_json::to_string(&a.others).unwrap_or_default()])?;
+        self.db.execute("INSERT INTO activity(start,end,app,bundle_id,title,url,private_time,others,call) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![a.start, a.end, a.app, a.bundle_id, a.title, a.url, a.private_time, serde_json::to_string(&a.others).unwrap_or_default(), a.call])?;
         Ok(self.db.last_insert_rowid())
     }
     pub fn activity_extend(&self, id: i64, end: i64) -> Res<()> {
@@ -613,13 +618,24 @@ impl Store {
     }
     /// Stretches that overlap the range, oldest first.
     pub fn activity_list(&self, from: i64, to: i64, limit: u32) -> Res<Vec<ActivitySpan>> {
-        let mut st = self.db.prepare("SELECT id,start,end,app,bundle_id,title,url,private_time,others FROM activity WHERE start<? AND end>=? ORDER BY start LIMIT ?")?;
+        let mut st = self.db.prepare("SELECT id,start,end,app,bundle_id,title,url,private_time,others,call FROM activity WHERE start<? AND end>=? ORDER BY start LIMIT ?")?;
         st.query_map(params![to, from, limit], |r| {
             Ok(ActivitySpan { id: r.get(0)?, start: r.get(1)?, end: r.get(2)?, app: r.get(3)?, bundle_id: r.get(4)?, title: r.get(5)?, url: r.get(6)?, private_time: r.get(7)?,
-                              others: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default() })
+                              others: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(), call: r.get(9)? })
         })?
         .collect()
     }
+    /// The picture taken nearest a moment, within `within` ms: one of the screen or of the window in front.
+    pub fn shot_near(&self, at: i64, within: i64) -> Res<Option<Shot>> {
+        self.db
+            .query_row(
+                &format!("SELECT {COLS} FROM shots s WHERE taken_at BETWEEN ? AND ? AND (COALESCE(json_extract(moment,'$.window_key'),'')='' OR json_extract(moment,'$.window_front')) ORDER BY ABS(taken_at-?) LIMIT 1"),
+                params![at - within, at + within, at],
+                |r| row_to_shot(&self.root, r),
+            )
+            .optional()
+    }
+
     /// Forget a span of time: every stretch that touches it goes whole. A stretch can't be cut, because its title may
     /// have been learnt during the part being forgotten.
     pub fn activity_forget(&self, from: i64, to: i64) -> Res<()> {
@@ -1004,7 +1020,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path()).unwrap();
         let span = |start, end, app: &str| ActivitySpan { start, end, app: app.into(), title: "zebra-title".into(), others: vec![crate::activity::OpenWindow { app: "Notes".into(), ..Default::default() }], ..Default::default() };
-        let a = s.activity_open(&span(100, 200, "A")).unwrap();
+        let mut called = span(100, 200, "A");
+        (called.call, called.url) = (true, "github.com".into());
+        let a = s.activity_open(&called).unwrap();
+        assert!(s.activity_list(0, 1000, 10).unwrap().iter().all(|x| x.call && x.url == "github.com"));
         s.activity_open(&span(200, 300, "B")).unwrap();
         s.activity_open(&span(300, 900, "C")).unwrap();
         s.activity_extend(a, 150).unwrap();
