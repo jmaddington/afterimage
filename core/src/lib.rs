@@ -919,9 +919,15 @@ impl Shared {
             if model.is_empty() { String::new() } else { url::Url::parse(&c.lm_url).ok().and_then(|u| u.host_str().map(|h| format!("{h}:{}", u.port_or_known_default().unwrap_or(0)))).unwrap_or_default() }
         };
         let slots = if model.is_empty() { 0 } else { self.slots_of(model) };
+        let (at, ms) = (now_ms(), started.elapsed().as_millis() as u64);
+        // AIDEV-NOTE: a step that began in a time since forgotten leaves no number behind, though it ended after the
+        // AIDEV-NOTE: forgetting (seen as a flaky test on a slow machine: a description still running when Forget ran).
+        let began = at - ms as i64;
+        if lock(&self.forgotten).iter().any(|x| (x.from..x.to).contains(&began) && began <= x.asked) {
+            return;
+        }
         let mut b = lock(&self.timed);
         if b.len() < 20_000 {
-            let (at, ms) = (now_ms(), started.elapsed().as_millis() as u64);
             b.push((at - ms as i64, Timing { at, op: op.into(), ms, ok, model: model.into(), host, effort: if model.is_empty() { String::new() } else { effort.into() }, pixels, lines: lines as u32, requests: requests as u32, slots }));
         }
     }
