@@ -69,8 +69,12 @@ public struct DayScreen: View {
                         Ribbon(spans: d.spans, window: window, ranks: ranks, lit: lit, selection: selection, engine: engine, labels: true) { t in
                             Task { if let s = try? await Task.detached(operation: { [engine] in try engine.shotNear(at: t) }).value { open(s) } }
                         } select: { r in
-                            selection = r
-                            Task { chosen = try? await Task.detached { [engine] in try engine.day(from: r.lowerBound, to: r.upperBound) }.value }
+                            (selection, chosen) = (r, nil)
+                            Task {
+                                let d = try? await Task.detached { [engine] in try engine.day(from: r.lowerBound, to: r.upperBound) }.value
+                                // Only if this is still the stretch chosen.
+                                if selection == r { chosen = d }
+                            }
                         }
                         .frame(height: 96)
                     } else {
@@ -146,8 +150,8 @@ public struct DayScreen: View {
                     Text(start.formatted(.dateTime.weekday(.abbreviated).day())).foregroundStyle(calendar.isDateInToday(start) ? .primary : .secondary)
                         .fontWeight(calendar.isDateInToday(start) ? .semibold : .regular).frame(width: 64, height: 31, alignment: .leading)
                     Ribbon(spans: d.spans, window: (d.from + from)..<(d.from + max(to, from + hour)), ranks: ranks, lit: lit, selection: nil, engine: engine, labels: i == week.count - 1) { _ in
-                        (date, mode) = (start, .day)
-                    } select: { _ in (date, mode) = (start, .day) }
+                        if start <= Date() { (date, mode) = (start, .day) }
+                    } select: { _ in if start <= Date() { (date, mode) = (start, .day) } }
                     .frame(height: i == week.count - 1 ? 59 : 31)
                     Text(d.activeMs >= 60_000 ? DayWords.length(d.activeMs) : "").monospacedDigit().foregroundStyle(.secondary).frame(width: 70, height: 31, alignment: .trailing)
                 }
@@ -186,18 +190,27 @@ public struct DayScreen: View {
     }
 
     private func step(_ by: Int) {
-        guard let d = calendar.date(byAdding: mode == .day ? .day : .weekOfYear, value: by, to: date), by < 0 || ms(calendar.startOfDay(for: d)) <= ms(Date()) else { return }
+        // Forward only as far as a day or week that has begun: the same test the button is disabled by.
+        guard by < 0 || bounds.upperBound <= ms(Date()), let d = calendar.date(byAdding: mode == .day ? .day : .weekOfYear, value: by, to: date) else { return }
         date = d
     }
 
     private func load() async {
-        let b = bounds, weekly = mode == .week, dayMs: Int64 = 86_400_000
+        let b = bounds
+        // Each day from its own midnight to the next: a day the clocks change is an hour longer or shorter.
+        var nights: [Int64] = []
+        if mode == .week {
+            var at = Date(timeIntervalSince1970: Double(b.lowerBound) / 1000)
+            while ms(at) < b.upperBound, nights.count < 8 {
+                nights.append(ms(at))
+                at = calendar.date(byAdding: .day, value: 1, to: at).map { calendar.startOfDay(for: $0.addingTimeInterval(3600)) } ?? at.addingTimeInterval(86_400)
+            }
+            nights.append(b.upperBound)
+        }
+        let edges = nights
         let got = await Task.detached { [engine] () -> (Day?, [Day]) in
             let whole = try? engine.day(from: b.lowerBound, to: b.upperBound)
-            guard weekly else { return (whole, []) }
-            // Midnight to midnight by the clock on the wall would need the calendar; a week of equal days is close enough for a ribbon.
-            let days = stride(from: b.lowerBound, to: b.upperBound, by: Int(dayMs)).compactMap { try? engine.day(from: $0, to: min($0 + dayMs, b.upperBound)) }
-            return (whole, days)
+            return (whole, zip(edges, edges.dropFirst()).compactMap { try? engine.day(from: $0, to: $1) })
         }.value
         guard b == bounds else { return }
         (day, week) = got

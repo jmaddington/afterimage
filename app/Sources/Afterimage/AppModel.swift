@@ -63,14 +63,16 @@ extension Shot {
     var status: Status?
     var loaded = false
 
-    var place: Place = .all { didSet { if place != oldValue { open = nil; reload() } } }
+    var place: Place = .all { didSet { if place != oldValue { open = nil; if place == .day { selection = [] }; reload() } } }
     var scope: DateScope = .any { didSet { if scope != oldValue { reload() } } }
     var query = "" { didSet { if query != oldValue { searchSoon() } } }
     var searching = false
     var selection: Set<Int64> = []
-    var open: Int64? { didSet { if open == nil, upTo != nil { upTo = nil; reload() } } }
+    var open: Int64? { didSet { if open == nil, upTo != nil { leaveMoment() } } }
     /// Opened from the Day view: the library is listed from this moment back, so a picture from long ago is in it.
+    // AIDEV-NOTE: set only by show(at:), after the place is changed (changing place closes the picture, which clears this).
     private var upTo: Int64?
+    private var scopeBefore: DateScope?
     var focusSearch = 0
     var confirmDelete: [Int64]?
     var confirmForget: Forget?
@@ -311,6 +313,8 @@ extension Shot {
                 groups = Self.group(r)
                 loaded = true
                 selection.formIntersection(r.map(\.id))
+                // A picture that isn't in the list can't be shown: no empty pane with keys acting on it.
+                if let o = open, !searching, !r.contains(where: { $0.id == o }) { open = nil }
             }
             do {
                 let first = try await Task.detached { [engine] in
@@ -355,9 +359,21 @@ extension Shot {
     }
     /// From the Day view: the picture nearest a moment, wherever in the library it is.
     func show(at shot: Shot) {
+        query = ""
+        place = .all
+        scopeBefore = scopeBefore ?? scope
         scope = .any
         upTo = shot.moment.takenAt + 1
-        show(shot.id)
+        selection = [shot.id]
+        open = shot.id
+        reload()
+    }
+    /// Back from that picture: the library as it was.
+    private func leaveMoment() {
+        upTo = nil
+        let before = scopeBefore
+        scopeBefore = nil
+        if let before, before != scope { scope = before } else { reload() }
     }
     func step(_ by: Int) {
         guard let id = open, let i = shots.firstIndex(where: { $0.id == id }), shots.indices.contains(i + by) else { return }

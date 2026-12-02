@@ -254,9 +254,10 @@ import Observation
             }
             sample.call = memory.call
             if isBrowser(bundleId: sample.front.bundleId), let w = front {
-                // Read again when the window or its title changes, and now and then besides: a page can change under one title.
-                let title = TriggerPolicy.stableTitle(w.title)
-                if memory.page.map({ $0.window != w.id || $0.title != title || now.timeIntervalSince($0.at) > 15 }) ?? true {
+                // Read again when the window or anything in its title changes, and every few seconds besides: a page can
+                // change under one title, and what was read of one page must not be said of the next for long.
+                let title = w.title
+                if memory.page.map({ $0.window != w.id || $0.title != title || now.timeIntervalSince($0.at) > 8 }) ?? true {
                     let r = Accessibility.read(pid: pid, visible: all, budget: 0.6)
                     memory.page = (w.id, title, now, r.complete ? r.windows : [], r.focusedURL ?? "")
                 }
