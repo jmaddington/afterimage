@@ -15,6 +15,8 @@ import Observation
     private let settings: AppSettings
     private let engine: Engine
     private let capturer: Capturer
+    /// Which network and place the Mac is at, for the rules about where to record.
+    public let whereabouts = Whereabouts()
     private var policy = TriggerPolicy()
     private var timer: Timer?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
@@ -100,6 +102,8 @@ import Observation
 
     private func woke() {
         asleep = false
+        // A Mac that slept may have been carried somewhere else.
+        whereabouts.moved()
         // Bursts of ScreenCaptureKit calls right after wake can make macOS ask for permission again.
         resumeAfter = Date().addingTimeInterval(5)
         policy.clear()
@@ -111,6 +115,8 @@ import Observation
             if p > Date() { return .paused(until: p == .distantFuture ? nil : p) }
             pausedUntil = nil
         }
+        // AIDEV-NOTE: privacy-critical. Hours, network and place rules stop everything, like Pause; unsure means stopped.
+        if let why = settings.recordWhen.whyNot(now: Date(), calendar: .current, network: whereabouts.network, place: whereabouts.place, accuracy: whereabouts.accuracy) { return .waiting(why) }
         if !Permissions.screen { return .needsPermission }
         if asleep || Session.isLocked { return .waiting("Screen locked") }
         if !ready { return .waiting("Getting ready") }
@@ -139,6 +145,8 @@ import Observation
             engine.setIdle(idle: AppSettings.leftAlone(idleSeconds: Session.idleSeconds, minutes: settings.idleMinutes, enabled: settings.idlePass || settings.deferAI))
             engine.setConditions(onPower: Session.onPower, calm: Session.calm)
         }
+        // Kept up even while off or paused, so Settings can offer the network and place the Mac is at.
+        whereabouts.follow(network: settings.recordWhen.needsNetwork, place: settings.recordWhen.needsPlace)
         let s = current()
         if s != state {
             // What happened before a pause isn't a reason to look after it.

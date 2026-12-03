@@ -85,6 +85,10 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   a microphone held by an app not in `alwaysListening`) or the app in front keeps the display awake. `activity.call` marks calls.
   Look at it without the app: `swift run afterimage-checks day <empty dir> <out prefix>` draws a made-up week to PNGs;
   `afterimage-checks presence` prints what the call detection sees right now.
+- When to record (Settings > Capture; `AfterimageKit/RecordWhen.swift`): `RecordWhen.whyNot` (hours, Wi-Fi names, places) is
+  asked in `Recorder.current()`; a reason becomes `.waiting(reason)`, which stops pictures and the Day log like Pause. Unknown
+  network or place means no recording. `Whereabouts` reads the SSID (CoreWLAN; needs Location Services) and, only with a place
+  rule on, the location (CoreLocation; macOS then asks Apple). Needs the location entitlement in `Resources/Afterimage.entitlements`.
 - Per-window capture ("Capture windows separately", `windowsSeparately`, off by default; epic afterimage-6g0 stage 1): which
   windows may be taken is pure policy in `core/src/windows.rs` (`plan_windows`, `keep_windows`); Swift glue in
   `WindowShots.swift`; the ScreenCaptureKit part is `Capturer.runWindows`. A browser window is taken only when in front;

@@ -57,6 +57,7 @@ private struct CaptureSettings: View {
                      ? "Each window is its own picture, including windows behind others, and a window behind is photographed only when it has changed. A browser is photographed only while it is the window in front. Minimised windows and windows on another desktop are skipped. Identical pictures are never saved twice."
                      : "Identical pictures are never saved twice.").foregroundStyle(.secondary)
             }
+            RecordWhenSection()
             Section {
                 Toggle("Keep a log of the window in front", isOn: $settings.trackActivity)
                 if settings.trackActivity {
@@ -444,6 +445,134 @@ private struct BrowserSection: View {
     private func act(_ f: () throws -> Void) {
         do { try f(); problem = nil } catch { problem = error.localizedDescription }
         changed += 1
+    }
+}
+
+/// The hours, Wi-Fi networks and places recording is kept to.
+struct RecordWhenSection: View {
+    @Environment(AppSettings.self) private var settings
+    @Environment(Recorder.self) private var recorder
+    @State private var placeName = ""
+
+    private var here: Whereabouts { recorder.whereabouts }
+    private var hereNetwork: String? { if case .known(let n?) = here.network, !n.isEmpty { n } else { nil } }
+
+    var body: some View {
+        @Bindable var settings = settings
+        let rules = settings.recordWhen
+        Section {
+            if rules.unreadable {
+                LabeledContent("These rules couldn’t be read, so nothing is being recorded") {
+                    Button("Start Over") { settings.recordWhen = RecordWhen() }
+                }
+            } else {
+                choices
+            }
+        } header: {
+            Text("When to record")
+        } footer: {
+            Text("Outside these, Afterimage takes no pictures and keeps no log, as if paused. Every rule you switch on has to agree, and when Afterimage can’t tell which network or place this is, it doesn’t record. macOS gives a network’s name only to apps allowed Location Services. For places, macOS works out where this Mac is with Apple’s location service; Afterimage keeps the places you add in its settings on this Mac and sends them nowhere.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var choices: some View {
+        @Bindable var settings = settings
+        let rules = settings.recordWhen
+        Group {
+            Toggle("Only at certain hours", isOn: $settings.recordWhen.hours)
+            if rules.hours {
+                LabeledContent("On") {
+                    HStack(spacing: 4) {
+                        ForEach(Self.week, id: \.self) { d in
+                            Toggle(Calendar.current.veryShortWeekdaySymbols[d - 1], isOn: Binding(
+                                get: { rules.days.contains(d) },
+                                set: { if $0 { settings.recordWhen.days.insert(d) } else { settings.recordWhen.days.remove(d) } }))
+                                .toggleStyle(.button).help(Calendar.current.weekdaySymbols[d - 1])
+                        }
+                    }
+                }
+                DatePicker("From", selection: minutes(\.from), displayedComponents: .hourAndMinute)
+                DatePicker("To", selection: minutes(\.to), displayedComponents: .hourAndMinute)
+                if rules.days.isEmpty { Text("No day is chosen, so nothing is recorded.").foregroundStyle(.secondary) }
+            }
+            Picker("Wi-Fi", selection: $settings.recordWhen.wifi) {
+                Text("Any network").tag(RecordWhen.Mode.anywhere)
+                Text("Only on these networks").tag(RecordWhen.Mode.only)
+                Text("Not on these networks").tag(RecordWhen.Mode.except)
+            }
+            if rules.needsNetwork {
+                LabeledContent("Networks") {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        ForEach(rules.networks, id: \.self) { n in
+                            HStack(spacing: 6) {
+                                Text(n)
+                                Button("Remove", systemImage: "minus.circle") { settings.recordWhen.networks.removeAll { $0 == n } }.buttonStyle(.borderless).labelStyle(.iconOnly)
+                            }
+                        }
+                        if let n = hereNetwork, !rules.networks.contains(n) {
+                            Button("Add “\(n)”") { settings.recordWhen.networks.append(n) }
+                        } else if here.allowed && hereNetwork == nil {
+                            Text("This Mac isn’t on a Wi-Fi network").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if rules.wifi == .only && rules.networks.isEmpty { Text("No network is listed, so nothing is recorded.").foregroundStyle(.secondary) }
+            Picker("Places", selection: $settings.recordWhen.place) {
+                Text("Anywhere").tag(RecordWhen.Mode.anywhere)
+                Text("Only at these places").tag(RecordWhen.Mode.only)
+                Text("Not at these places").tag(RecordWhen.Mode.except)
+            }
+            if rules.needsPlace {
+                ForEach(rules.places) { p in
+                    LabeledContent(p.name) {
+                        HStack(spacing: 6) {
+                            Picker("Within", selection: Binding(
+                                get: { p.radius },
+                                set: { r in if let i = settings.recordWhen.places.firstIndex(where: { $0.id == p.id }) { settings.recordWhen.places[i].radius = r } })) {
+                                ForEach(Self.radii(including: p.radius), id: \.self) { Text("Within \(Int($0)) m").tag($0) }
+                            }.labelsHidden().fixedSize()
+                            Button("Remove", systemImage: "minus.circle") { settings.recordWhen.places.removeAll { $0.id == p.id } }.buttonStyle(.borderless).labelStyle(.iconOnly)
+                        }
+                    }
+                }
+                if case .known(let spot) = here.place {
+                    LabeledContent("Where this Mac is now") {
+                        HStack(spacing: 6) {
+                            TextField("Name", text: $placeName, prompt: Text("Office")).labelsHidden().frame(width: 140)
+                            Button("Add") {
+                                let name = placeName.trimmingCharacters(in: .whitespaces)
+                                settings.recordWhen.places.append(AfterimageKit.Place(name: name.isEmpty ? "Place \(rules.places.count + 1)" : name, spot: spot, radius: Self.radius(for: here.accuracy)))
+                                placeName = ""
+                            }
+                        }
+                    }
+                } else if here.allowed {
+                    Text("Finding where this Mac is…").foregroundStyle(.secondary)
+                }
+            }
+            if rules.place == .only && rules.places.isEmpty { Text("No place is listed, so nothing is recorded.").foregroundStyle(.secondary) }
+            if (rules.needsNetwork || rules.needsPlace) && !here.allowed {
+                LabeledContent(here.refused ? "Location Services is off for Afterimage" : "Afterimage needs Location Services for this") {
+                    if here.refused {
+                        Button("Open Settings…") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!) }
+                    } else {
+                        Button("Ask…") { here.ask() }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Monday first.
+    static let week = [2, 3, 4, 5, 6, 7, 1]
+    static func radius(for accuracy: Double) -> Double { [200.0, 500, 1000, 2000].first { $0 >= accuracy * 2 } ?? 2000 }
+    static func radii(including r: Double) -> [Double] { Array(Set([100.0, 200, 500, 1000, 2000, r])).sorted() }
+
+    private func minutes(_ k: WritableKeyPath<RecordWhen, Int>) -> Binding<Date> {
+        Binding(
+            get: { let m = settings.recordWhen[keyPath: k]; return Calendar.current.date(bySettingHour: m / 60, minute: m % 60, second: 0, of: Date()) ?? Date() },
+            set: { let c = Calendar.current.dateComponents([.hour, .minute], from: $0); settings.recordWhen[keyPath: k] = (c.hour ?? 0) * 60 + (c.minute ?? 0) })
     }
 }
 

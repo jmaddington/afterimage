@@ -13,5 +13,6 @@
 <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Afterimage takes pictures of your screen, hides the secrets in them, and keeps them on this Mac so you can find things again.</string>
-<key>NSHumanReadableCopyright</key><string>MIT License</string>
+<key>NSLocationUsageDescription</key><string>Afterimage uses this only if you choose Wi-Fi networks or places to record at: to read the network’s name and, for places, where this Mac is. Neither is saved or sent anywhere by Afterimage.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Afterimage uses this only if you choose Wi-Fi networks or places to record at: to read the network’s name and, for places, where this Mac is. Neither is saved or sent anywhere by Afterimage.</string>
 </dict></plist>
