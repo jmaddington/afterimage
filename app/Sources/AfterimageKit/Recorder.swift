@@ -116,7 +116,7 @@ import Observation
             pausedUntil = nil
         }
         // AIDEV-NOTE: privacy-critical. Hours, network and place rules stop everything, like Pause; unsure means stopped.
-        if let why = settings.recordWhen.whyNot(now: Date(), calendar: .current, network: whereabouts.network, place: whereabouts.place) { return .waiting(why) }
+        if let why = settings.recordWhen.whyNot(now: Date(), calendar: .current, network: whereabouts.network, place: whereabouts.place, accuracy: whereabouts.accuracy) { return .waiting(why) }
         if !Permissions.screen { return .needsPermission }
         if asleep || Session.isLocked { return .waiting("Screen locked") }
         if !ready { return .waiting("Getting ready") }

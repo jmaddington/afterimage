@@ -461,6 +461,24 @@ struct RecordWhenSection: View {
         @Bindable var settings = settings
         let rules = settings.recordWhen
         Section {
+            if rules.unreadable {
+                LabeledContent("These rules couldn’t be read, so nothing is being recorded") {
+                    Button("Start Over") { settings.recordWhen = RecordWhen() }
+                }
+            } else {
+                choices
+            }
+        } header: {
+            Text("When to record")
+        } footer: {
+            Text("Outside these, Afterimage takes no pictures and keeps no log, as if paused. Every rule you switch on has to agree, and when Afterimage can’t tell which network or place this is, it doesn’t record. macOS gives a network’s name only to apps allowed Location Services. For places, macOS works out where this Mac is with Apple’s location service; Afterimage keeps the places you add in its settings on this Mac and sends them nowhere.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var choices: some View {
+        @Bindable var settings = settings
+        let rules = settings.recordWhen
+        Group {
             Toggle("Only at certain hours", isOn: $settings.recordWhen.hours)
             if rules.hours {
                 LabeledContent("On") {
@@ -475,6 +493,7 @@ struct RecordWhenSection: View {
                 }
                 DatePicker("From", selection: minutes(\.from), displayedComponents: .hourAndMinute)
                 DatePicker("To", selection: minutes(\.to), displayedComponents: .hourAndMinute)
+                if rules.days.isEmpty { Text("No day is chosen, so nothing is recorded.").foregroundStyle(.secondary) }
             }
             Picker("Wi-Fi", selection: $settings.recordWhen.wifi) {
                 Text("Any network").tag(RecordWhen.Mode.anywhere)
@@ -498,6 +517,7 @@ struct RecordWhenSection: View {
                     }
                 }
             }
+            if rules.wifi == .only && rules.networks.isEmpty { Text("No network is listed, so nothing is recorded.").foregroundStyle(.secondary) }
             Picker("Places", selection: $settings.recordWhen.place) {
                 Text("Anywhere").tag(RecordWhen.Mode.anywhere)
                 Text("Only at these places").tag(RecordWhen.Mode.only)
@@ -531,6 +551,7 @@ struct RecordWhenSection: View {
                     Text("Finding where this Mac is…").foregroundStyle(.secondary)
                 }
             }
+            if rules.place == .only && rules.places.isEmpty { Text("No place is listed, so nothing is recorded.").foregroundStyle(.secondary) }
             if (rules.needsNetwork || rules.needsPlace) && !here.allowed {
                 LabeledContent(here.refused ? "Location Services is off for Afterimage" : "Afterimage needs Location Services for this") {
                     if here.refused {
@@ -540,10 +561,6 @@ struct RecordWhenSection: View {
                     }
                 }
             }
-        } header: {
-            Text("When to record")
-        } footer: {
-            Text("Outside these, Afterimage takes no pictures and keeps no log, as if paused. Every rule you switch on has to agree, and when Afterimage can’t tell which network or place this is, it doesn’t record. macOS gives a network’s name only to apps allowed Location Services. For places, macOS works out where this Mac is with Apple’s location service; Afterimage keeps the places you add in its settings on this Mac and sends them nowhere.").foregroundStyle(.secondary)
         }
     }
 
@@ -554,7 +571,7 @@ struct RecordWhenSection: View {
 
     private func minutes(_ k: WritableKeyPath<RecordWhen, Int>) -> Binding<Date> {
         Binding(
-            get: { Calendar.current.startOfDay(for: Date()).addingTimeInterval(TimeInterval(settings.recordWhen[keyPath: k] * 60)) },
+            get: { let m = settings.recordWhen[keyPath: k]; return Calendar.current.date(bySettingHour: m / 60, minute: m % 60, second: 0, of: Date()) ?? Date() },
             set: { let c = Calendar.current.dateComponents([.hour, .minute], from: $0); settings.recordWhen[keyPath: k] = (c.hour ?? 0) * 60 + (c.minute ?? 0) })
     }
 }

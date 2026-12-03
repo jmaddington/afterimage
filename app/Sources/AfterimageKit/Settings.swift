@@ -93,7 +93,7 @@ import Observation
         awayMinutes = get("awayMinutes", 2)
         cameraMeansCall = get("cameraMeansCall", true)
         alwaysListening = get("alwaysListening", [String]())
-        recordWhen = (d.data(forKey: "recordWhen")).flatMap { try? JSONDecoder().decode(RecordWhen.self, from: $0) } ?? RecordWhen()
+        recordWhen = RecordWhen.saved(d.data(forKey: "recordWhen"))
         allDisplays = get("allDisplays", false)
         windowsSeparately = get("windowsSeparately", false)
         overviewSeconds = get("overviewSeconds", 60)
