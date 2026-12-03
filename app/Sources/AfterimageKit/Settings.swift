@@ -20,6 +20,8 @@ import Observation
     public var cameraMeansCall: Bool { didSet { save("cameraMeansCall", cameraMeansCall) } }
     /// Apps (bundle ids) that hold the microphone all the time: their listening is no sign of a call.
     public var alwaysListening: [String] { didSet { save("alwaysListening", alwaysListening) } }
+    /// The hours, Wi-Fi networks and places recording is kept to. Nothing chosen: always.
+    public var recordWhen: RecordWhen { didSet { if let data = try? JSONEncoder().encode(recordWhen) { save("recordWhen", data) } } }
     public var allDisplays: Bool { didSet { save("allDisplays", allDisplays) } }
     /// Photograph each window on its own, covered or not, instead of the whole display. Off unless chosen.
     public var windowsSeparately: Bool { didSet { save("windowsSeparately", windowsSeparately) } }
@@ -91,6 +93,7 @@ import Observation
         awayMinutes = get("awayMinutes", 2)
         cameraMeansCall = get("cameraMeansCall", true)
         alwaysListening = get("alwaysListening", [String]())
+        recordWhen = (d.data(forKey: "recordWhen")).flatMap { try? JSONDecoder().decode(RecordWhen.self, from: $0) } ?? RecordWhen()
         allDisplays = get("allDisplays", false)
         windowsSeparately = get("windowsSeparately", false)
         overviewSeconds = get("overviewSeconds", 60)

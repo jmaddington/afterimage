@@ -15,6 +15,8 @@ writes, or by meaning. The app is SwiftUI; the engine that hides, saves and sear
   Link, LM Studio may run the model on one of your own linked machines; the app names them in Settings.
 - **It goes online for one thing only: "Check for Updates", when you click it.** That asks GitHub which release is
   the latest and sends nothing about you, your Mac or your library. It never checks by itself.
+  One thing macOS does on its behalf, and only if you ask for it: if you choose places to record at, macOS works out
+  where this Mac is with Apple's location service. Afterimage sends nothing itself.
 - **Raw pixels never touch the disk unencrypted.** A capture lives in memory until its secrets have been frosted. One
   code path writes pictures, and it is only handed the frosted frame. The one exception is a Labs option that is off
   by default, "Use the model only while I'm away": screenshots taken while you work are then written encrypted
@@ -87,6 +89,20 @@ Pictures are kept for 30 days and up to 20 GB by default, oldest removed first; 
 turned off. A picture you mark Keep is not removed automatically and does not count toward the limit. You can
 delete pictures, or Forget the last 10 minutes, the last hour, today, or everything, which also drops captures
 still waiting in memory or in the encrypted waiting folder.
+
+### When to record
+
+Settings > Capture > "When to record" keeps recording to certain hours, Wi-Fi networks or places. Outside them
+Afterimage takes no pictures and keeps no log, exactly as if you had pressed Pause, and the menu says why.
+
+- **Hours**: one stretch of the day on the weekdays you pick. It may run past midnight.
+- **Wi-Fi**: record only on the networks you list, or everywhere except them.
+- **Places**: record only within a distance of the places you add, or everywhere except there. A place is added from
+  where the Mac is at that moment.
+
+Every rule you switch on has to agree. When Afterimage can't tell which network or place this is, it doesn't record.
+macOS gives a network's name only to apps allowed Location Services, so the Wi-Fi and place rules ask for that
+permission; the hours need none. The places you add are kept in the app's settings on this Mac.
 
 ## Where the day went
 
