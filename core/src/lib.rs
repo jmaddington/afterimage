@@ -2527,6 +2527,8 @@ mod tests {
         // Forgetting the time takes its numbers too, and so does switching developer mode off.
         e.ingest(frame(now_ms()));
         wait(|| e.timings(100).unwrap().iter().filter(|x| x.op == "save").count() == 2);
+        // Its description too: one begun after the request would rightly leave its number behind (seen as a flaky run).
+        wait(|| e.stats().unwrap().pending == 0 && e.timings(100).unwrap().iter().filter(|x| x.op == "describe").count() == 2);
         e.forget(0, now_ms() + 1000).unwrap();
         assert!(e.timings(100).unwrap().is_empty());
         e.ingest(frame(now_ms() + 5000));
