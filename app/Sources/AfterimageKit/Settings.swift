@@ -77,6 +77,21 @@ import Observation
     public var deferAI: Bool { didSet { save("deferAI", deferAI) } }
     /// Labs: leave the model alone while on battery. Pictures taken meanwhile wait sealed on disk until power is back.
     public var batteryWait: Bool { didSet { save("batteryWait", batteryWait) } }
+    /// What the model does while the Mac runs on battery.
+    public enum OnBattery: String, Sendable { case usual, checks, nothing }
+    // AIDEV-NOTE: one choice in Settings over two stored keys (`describe`, `batteryWait`), so older saves still read.
+    public var onBattery: OnBattery {
+        get { batteryWait ? .nothing : describe == "pluggedIn" ? .checks : .usual }
+        set {
+            batteryWait = newValue == .nothing
+            if describe != "never" { describe = newValue == .usual ? "always" : "pluggedIn" }
+        }
+    }
+    /// Whether pictures are described at all.
+    public var describes: Bool {
+        get { describe != "never" }
+        set { if !newValue { describe = "never" } else if describe == "never" { describe = "pluggedIn" } }
+    }
     /// The most disk the encrypted waiting screenshots may take, in GB. Past it the oldest are dropped.
     public var waitingGB: Int { didSet { save("waitingGB", waitingGB) } }
     /// Minutes without a key or the pointer before the Mac counts as left alone.

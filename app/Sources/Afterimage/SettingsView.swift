@@ -203,14 +203,22 @@ private struct IntelligenceSettings: View {
                 Text("Built-in rules catch card numbers, Social Security numbers, keys and labelled passwords. Only the model catches a password with no label.").foregroundStyle(.secondary)
             }
             Section {
-                Picker("Describe pictures", selection: $settings.describe) {
-                    Text("When plugged in").tag("pluggedIn")
-                    Text("Always").tag("always")
-                    Text("Never").tag("never")
-                }
+                Toggle("Describe pictures", isOn: $settings.describes)
                 LabeledContent("Search model") { ModelPicker(models: models, vision: false, selection: $settings.embedModel).labelsHidden() }
             } footer: {
                 Text("Descriptions and search by meaning are made after secrets are hidden. The model is released after five idle minutes.").foregroundStyle(.secondary)
+            }
+            Section {
+                Picker("On battery", selection: $settings.onBattery) {
+                    Text("Use the model as usual").tag(AppSettings.OnBattery.usual)
+                    if settings.describes { Text("Check for secrets, describe later").tag(AppSettings.OnBattery.checks) }
+                    Text("🧪 Don’t use the model").tag(AppSettings.OnBattery.nothing)
+                }
+            } footer: {
+                Text(settings.onBattery == .nothing
+                     ? "An experiment. On battery nothing is sent to the model: each screenshot is encrypted (AES-256, key in your Keychain) and set aside, out of the library and search, until the Mac is plugged in again; then it is checked for secrets, saved and described as usual. Meanwhile search is by words only."
+                     : settings.onBattery == .checks ? "On battery, pictures are still checked for secrets and saved; their descriptions are written once the Mac is plugged in."
+                     : "The model is used the same on battery as plugged in.").foregroundStyle(.secondary)
             }
             Section {
                 Toggle("Second pass when idle", isOn: $settings.idlePass).disabled(settings.describe == "never")
@@ -224,7 +232,6 @@ private struct IntelligenceSettings: View {
                     }
                 }
                 Toggle("Use the model only while I'm away", isOn: $settings.deferAI)
-                Toggle("Don't use the model on battery", isOn: $settings.batteryWait)
                 if settings.deferAI || settings.batteryWait {
                     Stepper("Keep up to \(settings.waitingGB) GB waiting", value: $settings.waitingGB, in: 1...500)
                 }
@@ -234,7 +241,7 @@ private struct IntelligenceSettings: View {
             } header: {
                 Text("🧪 Labs")
             } footer: {
-                Text("Experiments that may change or go. Only while I'm away: nothing is sent to the model while you work. Each screenshot is encrypted (AES-256, key in your Keychain) and set aside, out of the library and search, until you have been away that long; then it is checked for secrets, saved and described as usual. It stops when you come back. Not on battery: the same, until the Mac is plugged in again; meanwhile search is by words only. Past the amount set here, the oldest waiting screenshots are dropped unchecked. Second pass: while nobody is at the Mac and it is plugged in, a second model, which can be bigger and slower, writes a fuller account of each saved picture, newest first. It stops when you come back.").foregroundStyle(.secondary)
+                Text("Experiments that may change or go. Only while I'm away: nothing is sent to the model while you work. Each screenshot is encrypted (AES-256, key in your Keychain) and set aside, out of the library and search, until you have been away that long; then it is checked for secrets, saved and described as usual. It stops when you come back. Past the amount set here (it also holds what waits for power, if the model is left alone on battery), the oldest waiting screenshots are dropped unchecked. Second pass: while nobody is at the Mac and it is plugged in, a second model, which can be bigger and slower, writes a fuller account of each saved picture, newest first. It stops when you come back.").foregroundStyle(.secondary)
             }
             Section {
                 Toggle("Developer mode", isOn: $settings.developer)
@@ -497,12 +504,12 @@ struct RecordWhenSection: View {
                 if rules.days.isEmpty { Text("No day is chosen, so nothing is recorded.").foregroundStyle(.secondary) }
             }
             Picker("Wi-Fi", selection: $settings.recordWhen.wifi) {
-                Text("Any network").tag(RecordWhen.Mode.anywhere)
-                Text("Only on these networks").tag(RecordWhen.Mode.only)
-                Text("Not on these networks").tag(RecordWhen.Mode.except)
+                Text("Record on any network").tag(RecordWhen.Mode.anywhere)
+                Text("Record everywhere except the networks listed").tag(RecordWhen.Mode.except)
+                Text("Record only on the networks listed").tag(RecordWhen.Mode.only)
             }
             if rules.needsNetwork {
-                LabeledContent("Networks") {
+                LabeledContent(rules.wifi == .except ? "Never record on" : "Record only on") {
                     VStack(alignment: .trailing, spacing: 6) {
                         ForEach(rules.networks, id: \.self) { n in
                             HStack(spacing: 6) {
@@ -520,9 +527,9 @@ struct RecordWhenSection: View {
             }
             if rules.wifi == .only && rules.networks.isEmpty { Text("No network is listed, so nothing is recorded.").foregroundStyle(.secondary) }
             Picker("Places", selection: $settings.recordWhen.place) {
-                Text("Anywhere").tag(RecordWhen.Mode.anywhere)
-                Text("Only at these places").tag(RecordWhen.Mode.only)
-                Text("Not at these places").tag(RecordWhen.Mode.except)
+                Text("Record anywhere").tag(RecordWhen.Mode.anywhere)
+                Text("Record everywhere except the places listed").tag(RecordWhen.Mode.except)
+                Text("Record only at the places listed").tag(RecordWhen.Mode.only)
             }
             if rules.needsPlace {
                 ForEach(rules.places) { p in
