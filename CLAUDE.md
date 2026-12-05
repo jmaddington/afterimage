@@ -124,6 +124,10 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   and saves them one at a time, oldest first. Room on disk: `waitingGB` (default 20) -> `Config.waiting_max_bytes`.
   Live: `AFTERIMAGE_LIVE=1 AFTERIMAGE_DEFER=1 swift run afterimage-checks seed <dir> ../fixtures`.
 
+- Labs, "Don't use the model on battery" (`batteryWait` -> `Config.battery_wait`): `held()` is also true while on battery
+  (`Engine::set_conditions`, from `Session.onPower` every 5 s), so the same sealing applies until power is back; a search
+  is then by words only (no embedding call).
+
 - Order of work: oldest taken first everywhere (checks, descriptions, idle pass, re-embedding; `Store::next_*` order by
   `taken_at`). While sealed pictures wait, a new one is sealed behind them (`Shared::behind`) and so needs the model too;
   not while the model is out of reach (`waiting_away`): then it is saved as usual and `require_ai` decides.

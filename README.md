@@ -18,10 +18,11 @@ writes, or by meaning. The app is SwiftUI; the engine that hides, saves and sear
   One thing macOS does on its behalf, and only if you ask for it: if you choose places to record at, macOS works out
   where this Mac is with Apple's location service. Afterimage sends nothing itself.
 - **Raw pixels never touch the disk unencrypted.** A capture lives in memory until its secrets have been frosted. One
-  code path writes pictures, and it is only handed the frosted frame. The one exception is a Labs option that is off
-  by default, "Use the model only while I'm away": screenshots taken while you work are then written encrypted
+  code path writes pictures, and it is only handed the frosted frame. The one exception is two Labs options that are off
+  by default, "Use the model only while I'm away" and "Don't use the model on battery": screenshots taken while you
+  work, or while on battery, are then written encrypted
   (AES-256-GCM, the key in your Keychain, this Mac only) to a waiting folder, kept out of the library and search, and
-  decrypted only in memory for the same check once you are away. The same goes for text: the index, window titles and
+  decrypted only in memory for the same check once you are away or plugged in again. The same goes for text: the index, window titles and
   page addresses are masked first, and addresses lose their query and fragment.
 - **It does not save when it is unsure.** By default a picture the model could not check is discarded, not saved.
   A browser whose windows cannot be read is left out of the picture. Signals from the browser extension can only

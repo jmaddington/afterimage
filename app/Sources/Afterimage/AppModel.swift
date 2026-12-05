@@ -468,9 +468,11 @@ extension Shot {
         case .watching:
             if let m = missingPermissions.first { return m.cost }
             if let t = lmTrouble { return settings.requireAI ? "\(t), so nothing is being saved" : "\(t), using built-in rules" }
-            if let t = status?.waitingTrouble, !t.isEmpty, settings.deferAI { return t }
+            if let t = status?.waitingTrouble, !t.isEmpty, settings.deferAI || settings.batteryWait { return t }
             if status?.busy == true { return "Checking for secrets" }
-            if let n = status?.waiting, n > 0, settings.deferAI { return "\(n) screenshot\(n == 1 ? "" : "s") waiting until you're away" }
+            if let n = status?.waiting, n > 0, settings.deferAI || settings.batteryWait {
+                return "\(n) screenshot\(n == 1 ? "" : "s") waiting " + (settings.batteryWait && !Session.onPower ? "for power" : settings.deferAI ? "until you're away" : "to be checked")
+            }
             if !recorder.lastNote.isEmpty { return recorder.lastNote }
             if let d = recorder.lastCapture { return "Last captured \(d.formatted(date: .omitted, time: .shortened))" }
             return "Watching"
