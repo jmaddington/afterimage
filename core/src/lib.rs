@@ -165,6 +165,9 @@ pub struct Config {
     /// The most that may wait sealed on disk, in bytes. Past it the oldest go. 0: the built-in amount.
     #[uniffi(default = 0)]
     pub waiting_max_bytes: u64,
+    /// Leave the model alone while on battery. Pictures taken meanwhile wait sealed on disk, as with `defer_ai`.
+    #[uniffi(default = false)]
+    pub battery_wait: bool,
 }
 
 /// How much a description says.
@@ -452,7 +455,10 @@ impl Engine {
     }
 
     pub fn set_conditions(&self, on_power: bool, calm: bool) {
-        self.s.on_power.store(on_power, SeqCst);
+        // Power back: pictures that waited for it can be checked now.
+        if self.s.on_power.swap(on_power, SeqCst) != on_power {
+            self.s.wake.notify_all();
+        }
         self.s.calm.store(calm, SeqCst);
     }
 
@@ -858,7 +864,9 @@ impl Shared {
     fn search(&self, filter: Filter, semantic: bool, limit: u32) -> Result<Vec<Shot>, EngineError> {
         let c = lock(&self.config).clone();
         let style = lm::embed_style(&c.embed_model);
-        let emb = if semantic && !c.embed_model.is_empty() && filter.text.trim().chars().count() >= 3 {
+        // On battery with the model left alone, a search is by words only: meaning would wake the embedding model.
+        let spared = c.battery_wait && !self.on_power.load(SeqCst);
+        let emb = if semantic && !spared && !c.embed_model.is_empty() && filter.text.trim().chars().count() >= 3 {
             let (l, tape) = self.taped(&c);
             let e = l.and_then(|l| {
                 self.ensure(&l, &c.embed_model, 2048)?;
@@ -953,9 +961,11 @@ impl Shared {
         }
     }
 
-    /// The model is being left alone until nobody is at the Mac.
+    /// The model is being left alone: until nobody is at the Mac, or until the Mac is on power again.
+    // AIDEV-NOTE: privacy-critical. While held, a picture is only ever sealed (`put_aside`); it is never saved unchecked.
     fn held(&self) -> bool {
-        lock(&self.config).defer_ai && !self.idle.load(SeqCst)
+        let c = lock(&self.config);
+        (c.defer_ai && !self.idle.load(SeqCst)) || (c.battery_wait && !self.on_power.load(SeqCst))
     }
 
     /// Seal a frame on disk for later instead of checking it now. Err: it couldn't be, and here it is back.
@@ -1694,7 +1704,7 @@ fn save_loop(s: Arc<Shared>) {
             if did || !q.frames.is_empty() || q.stop {
                 continue;
             }
-            let nap = if lock(&s.config).defer_ai { 5 } else { 15 };
+            let nap = if { let c = lock(&s.config); c.defer_ai || c.battery_wait } { 5 } else { 15 };
             q = s.wake.wait_timeout(q, Duration::from_secs(nap)).map_or_else(|e| e.into_inner().0, |r| r.0);
             if q.frames.is_empty() && !q.stop {
                 drop(q);
@@ -2167,7 +2177,7 @@ mod tests {
 
     // Port 9 refuses connections: stands in for LM Studio being off.
     fn config(require_ai: bool) -> Config {
-        Config { lm_url: "http://127.0.0.1:9".into(), model: "m".into(), embed_model: String::new(), require_ai, describe: DescribeWhen::Never, max_age_days: 0, max_bytes: 0, unload_after_secs: 0, developer: false, detail: DescribeDetail::Brief, custom_long: false, custom_tokens: 900, custom_chars: 4000, custom_edge: 1280, reasoning: "off".into(), idle_model: String::new(), idle_reasoning: "off".into(), defer_ai: false, waiting_max_bytes: 0 }
+        Config { lm_url: "http://127.0.0.1:9".into(), model: "m".into(), embed_model: String::new(), require_ai, describe: DescribeWhen::Never, max_age_days: 0, max_bytes: 0, unload_after_secs: 0, developer: false, detail: DescribeDetail::Brief, custom_long: false, custom_tokens: 900, custom_chars: 4000, custom_edge: 1280, reasoning: "off".into(), idle_model: String::new(), idle_reasoning: "off".into(), defer_ai: false, waiting_max_bytes: 0, battery_wait: false }
     }
     fn frame(at: i64) -> Frame {
         let l = |t: &str, y: f64| TextLine { text: t.into(), rect: Rect { x: 0.1, y, w: 0.5, h: 0.1 }, tokens: vec![], code: false };
@@ -2215,6 +2225,40 @@ mod tests {
         assert!(shot.ai_checked);
         let text: String = e.lines(shot.id).unwrap().into_iter().map(|l| l.text).collect();
         assert!(!text.contains("quartz-otter-9") && !text.contains("hunter22"), "{text}");
+        e.shutdown();
+    }
+
+    #[test]
+    fn on_battery_pictures_wait_sealed_until_power_is_back_when_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(FakeHost(Default::default()));
+        let c = Config { lm_url: fake_lm(FOUND, 200), battery_wait: true, ..config(false) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c.clone(), h.clone()).unwrap();
+        // On power the option changes nothing: checked by the model and saved at once.
+        e.ingest(secretive(1000));
+        wait(|| e.stats().unwrap().count == 1);
+        assert_eq!(e.status().waiting, 0);
+        // On battery: sealed, out of the library, nothing in the clear, however idle the Mac is.
+        e.set_conditions(false, true);
+        e.set_idle(true);
+        e.ingest(secretive(2000));
+        wait(|| e.status().waiting == 1);
+        assert_eq!((e.stats().unwrap().count, lock(&h.0).len()), (1, 1));
+        let on_disk = waiting_bytes(d.path());
+        assert!(!on_disk.is_empty() && !has(&on_disk, "hunter22") && !has(&on_disk, "quartz-otter-9"));
+        // A search by meaning would wake the embedding model: on battery it is by words alone, and still answers.
+        e.set_config(Config { embed_model: "e".into(), ..c.clone() });
+        assert!(e.search(Filter { text: "anything at all".into(), ..Filter::default() }, true, 5).is_ok());
+        // Power is back: the model checks it and it is saved.
+        e.set_conditions(true, true);
+        wait(|| e.stats().unwrap().count == 2);
+        wait(|| e.status().waiting == 0);
+        assert!(e.list(Filter::default(), 1, 0).unwrap().remove(0).ai_checked);
+        // Switched off, battery means nothing.
+        e.set_config(Config { battery_wait: false, ..c });
+        e.set_conditions(false, true);
+        e.ingest(secretive(3000));
+        wait(|| e.stats().unwrap().count == 3);
         e.shutdown();
     }
 
