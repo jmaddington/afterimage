@@ -77,6 +77,28 @@ import Testing
         #expect(!s.config.batteryWait)
         s.batteryWait = true
         #expect(s.config.batteryWait)
+        s.batteryWait = false
+        // One choice says what the model does on battery: checks only (as it comes), everything, or nothing.
+        #expect(s.onBattery == .checks && s.describes && s.config.describe == .pluggedIn)
+        s.onBattery = .usual
+        #expect(s.describe == "always" && !s.batteryWait && s.config.describe == .always)
+        s.onBattery = .nothing
+        #expect(s.batteryWait && s.describe == "pluggedIn" && s.onBattery == .nothing)
+        s.onBattery = .checks
+        #expect(!s.batteryWait && s.describe == "pluggedIn")
+        // No descriptions at all: on battery there is only "as usual" or "nothing", and the choice outlasts it.
+        s.describes = false
+        #expect(s.describe == "never" && s.onBattery == .usual && s.config.describe == .never)
+        s.onBattery = .nothing
+        #expect(s.describe == "never" && s.batteryWait)
+        s.onBattery = .checks
+        #expect(s.describe == "never" && !s.batteryWait && s.onBattery == .usual)
+        s.describes = true
+        #expect(s.describe == "pluggedIn" && s.onBattery == .checks)
+        s.describes = true
+        s.onBattery = .usual
+        s.describes = true
+        #expect(s.describe == "always")
         #expect(!AppSettings.leftAlone(idleSeconds: 179, minutes: 3, enabled: true) && AppSettings.leftAlone(idleSeconds: 180, minutes: 3, enabled: true))
         #expect(!AppSettings.leftAlone(idleSeconds: 9999, minutes: 3, enabled: false) && AppSettings.leftAlone(idleSeconds: 60, minutes: 0, enabled: true))
         #expect(Session.whole(125.9) == 125 && Session.whole(-3) == 0 && Session.whole(.infinity) == 0 && Session.whole(.nan) == 0)
