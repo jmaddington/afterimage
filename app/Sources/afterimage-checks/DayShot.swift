@@ -4,8 +4,8 @@ import AppKit
 import SwiftUI
 
 /// day <dir> <out>: fill a throwaway library's activity log with a made-up week and draw the Day view to <out>-day.png,
-/// <out>-week.png and their dark twins, so the screen can be looked at without the app or anyone's real day.
-@MainActor func dayShot(dir: String, out: String) throws {
+/// <out>-week.png, one for each scrolling look (ribbon, film, lanes, playhead) and their dark twins, so the screen can be looked at without the app or anyone's real day.
+@MainActor func dayShot(dir: String, out: String, fixtures: String = "../fixtures") throws {
     let config = Config(lmUrl: "http://127.0.0.1:9", model: "", embedModel: "", requireAi: false, describe: .never, maxAgeDays: 0, maxBytes: 0, unloadAfterSecs: 0,
                         detail: AppSettings.detail("brief", developer: true), customLong: false, customTokens: 900, customChars: 4000, customEdge: 1280, reasoning: "off", idleModel: "", idleReasoning: "off", deferAi: false)
     let engine = try Engine(root: dir, config: config, host: ImageHost(vault: .file(URL(fileURLWithPath: dir).appending(path: "waiting.key"))))
@@ -43,6 +43,22 @@ import SwiftUI
     func ms(_ d: Date) -> Int64 { Int64(d.timeIntervalSince1970 * 1000) }
     let yesterday = cal.date(byAdding: .day, value: -1, to: today)!
     let one = try engine.day(from: ms(yesterday), to: ms(today))
+    // Pictures for the scrolling looks, when the fixtures are at hand: one every few minutes of yesterday's stretches.
+    var n: UInt64 = 0
+    let pictures = ["onboarding", "terminal", "notes", "checkout", "clean"].compactMap { Pixels.load("\(fixtures)/\($0).png") }
+    for s in one.spans where !s.privateTime && !pictures.isEmpty {
+        for t in stride(from: s.start + 40_000, to: s.end, by: 7 * 60_000) {
+            let img = pictures[Int(n) % pictures.count]
+            guard let b = Pixels.bitmap(img) else { continue }
+            let m = Moment(takenAt: t, trigger: "interval", display: "Built-in Display", appName: s.app, bundleId: s.bundleId, windowTitle: "w", url: "", userName: "dana", fullName: "Dana Whitfield", host: "Demo Mac", sessions: [], runningApps: [])
+            engine.ingest(frame: Frame(rgba: b.data, width: UInt32(b.width), height: UInt32(b.height), stride: UInt32(b.stride), lines: try Recognizer.lines(in: img), moment: m, displayKey: "day-\(n)"))
+            n += 1
+            while try engine.stats().count < n && engine.status().discarded == 0 { Thread.sleep(forTimeInterval: 0.05) }
+        }
+    }
+    let all = try engine.list(filter: Filter(text: "", bundleId: nil, from: ms(yesterday), to: ms(today), onlyKept: false, onlyHidden: false), limit: 5000, offset: 0)
+    let shown = DayPictures(shots: all, spans: one.spans)
+    print("\(shown.shots.count) pictures of \(all.count) on the timeline")
     let w = cal.dateInterval(of: .weekOfYear, for: yesterday)!
     let whole = try engine.day(from: ms(w.start), to: ms(w.end))
     let days = try stride(from: ms(w.start), to: ms(w.end), by: 86_400_000).map { try engine.day(from: $0, to: $0 + 86_400_000) }
@@ -50,7 +66,9 @@ import SwiftUI
         let shots: [(String, AnyView)] = [
             ("day", AnyView(DayScreen(engine: engine, date: yesterday, showing: one) { _ in })),
             ("week", AnyView(DayScreen(engine: engine, date: yesterday, mode: .week, showing: whole, week: days) { _ in })),
-        ]
+        ] + [DayLook.ribbon, .film, .lanes, .playhead].map { l in
+            (l.rawValue.lowercased(), AnyView(DayScreen(engine: engine, date: yesterday, look: l, showing: one, pictures: shown) { _ in }))
+        }
         for (name, view) in shots {
             // In a window that is never shown: controls and scrolling lists draw as they would on screen.
             let host = NSHostingView(rootView: view.frame(width: 1040, height: 720).environment(\.colorScheme, scheme))
@@ -58,7 +76,7 @@ import SwiftUI
             window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
             window.contentView = host
             host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            RunLoop.main.run(until: Date().addingTimeInterval(1.2))
             guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { print("couldn't draw \(name)"); continue }
             host.cacheDisplay(in: host.bounds, to: rep)
             try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(out)-\(name)\(tag).png"))

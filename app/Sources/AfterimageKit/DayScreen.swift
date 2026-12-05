@@ -5,6 +5,7 @@ import SwiftUI
 /// Where a day went: one sentence, one ribbon, a few rows. Sites stand beside apps.
 // AIDEV-NOTE: reads only what the activity log kept (`Engine::day`); nothing here looks at the screen.
 // AIDEV-NOTE: `showing`/`week` let afterimage-checks draw it without an engine call (see `day` in main.swift).
+// AIDEV-NOTE: the scrolling looks (Ribbon, Film, Lanes, Playhead) live in Timeline.swift; their arithmetic in TimelineMath.swift.
 public struct DayScreen: View {
     public enum Mode: String, CaseIterable { case day = "Day", week = "Week" }
 
@@ -22,8 +23,20 @@ public struct DayScreen: View {
     @State private var lit: String?
     @State private var expanded: Set<String> = []
     @State private var all = false
+    @State private var look: DayLook
+    /// The day's pictures, for the looks that show them. Nil in Summary and Week, which don't.
+    @State private var pictures: DayPictures?
+    /// Points an hour is drawn across in the looks drawn to scale.
+    @State private var scale: Double
+    @State private var pointer = TimePointer()
+    @State private var go: Int64?
 
-    public init(engine: Engine, tracking: Bool = true, date: Date = Date(), mode: Mode = .day, showing: Day? = nil, week: [Day] = [], open: @escaping (Shot) -> Void) {
+    public init(engine: Engine, tracking: Bool = true, date: Date = Date(), mode: Mode = .day, look: DayLook? = nil, showing: Day? = nil, week: [Day] = [],
+                pictures: DayPictures? = nil, open: @escaping (Shot) -> Void) {
+        let d = UserDefaults.standard
+        _look = State(initialValue: look ?? DayLook(rawValue: d.string(forKey: "dayLook") ?? "") ?? .summary)
+        _scale = State(initialValue: d.double(forKey: "dayScale") > 0 ? TimelineMath.zoom(d.double(forKey: "dayScale"), by: 1) : 300)
+        _pictures = State(initialValue: pictures)
         self.engine = engine
         self.open = open
         self.tracking = tracking
@@ -42,6 +55,8 @@ public struct DayScreen: View {
     }
     /// What the sentence and the rows describe: the stretch dragged over, or the whole day or week.
     private var shown: Day? { selection == nil ? day : chosen ?? day }
+    /// A look that scrolls is drawn: asked for, in Day, and there is something to draw.
+    private var scrolling: Bool { mode == .day && look != .summary && day?.spans.isEmpty == false }
     private var ranks: [String: Int] {
         Dictionary(uniqueKeysWithValues: (day?.rows ?? []).prefix(DayPalette.colors.count).enumerated().map { ($1.key, $0) })
     }
@@ -64,18 +79,13 @@ public struct DayScreen: View {
             }
             if let d = day {
                 Group {
-                    if mode == .day {
+                    if scrolling {
+                        if let p = pictures { timeline(d, p) } else { Color.clear.frame(height: 96) }
+                    } else if mode == .day {
                         let window = DayWords.window(d.spans, day: bounds)
                         Ribbon(spans: d.spans, window: window, ranks: ranks, lit: lit, selection: selection, engine: engine, labels: true) { t in
                             Task { if let s = try? await Task.detached(operation: { [engine] in try engine.shotNear(at: t) }).value { open(s) } }
-                        } select: { r in
-                            (selection, chosen) = (r, nil)
-                            Task {
-                                let d = try? await Task.detached { [engine] in try engine.day(from: r.lowerBound, to: r.upperBound) }.value
-                                // Only if this is still the stretch chosen.
-                                if selection == r { chosen = d }
-                            }
-                        }
+                        } select: { choose($0) }
                         .frame(height: 96)
                     } else {
                         weekRibbons
@@ -87,8 +97,10 @@ public struct DayScreen: View {
                                            systemImage: tracking ? "moon.zzz" : "pause.circle",
                                            description: Text(tracking ? "Afterimage wasn’t watching, or nobody was here." : "Turn on “Keep a log of the window in front” in Settings."))
                         .frame(maxHeight: .infinity)
-                } else {
+                } else if !scrolling || look == .ribbon || look == .film {
                     rows(shown ?? d)
+                } else if look == .lanes {
+                    Spacer(minLength: 0)
                 }
             } else {
                 Spacer()
@@ -98,11 +110,13 @@ public struct DayScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         .focusable().focusEffectDisabled()
-        .onKeyPress(.leftArrow) { step(-1); return .handled }
-        .onKeyPress(.rightArrow) { step(1); return .handled }
+        .onKeyPress(.leftArrow) { arrow(-1); return .handled }
+        .onKeyPress(.rightArrow) { arrow(1); return .handled }
         .onKeyPress(.escape) { (selection, chosen) = (nil, nil); return .handled }
-        .task(id: "\(bounds.lowerBound)-\(mode.rawValue)") {
-            (selection, chosen) = (nil, nil)
+        .onChange(of: look) { _, l in UserDefaults.standard.set(l.rawValue, forKey: "dayLook") }
+        .onChange(of: scale) { _, v in UserDefaults.standard.set(v, forKey: "dayScale") }
+        .task(id: "\(bounds.lowerBound)-\(mode.rawValue)-\(look == .summary)") {
+            (selection, chosen, pictures) = (nil, nil, nil)
             while !Task.isCancelled {
                 await load()
                 // A day still going on is looked at again; a past one doesn't change.
@@ -116,6 +130,17 @@ public struct DayScreen: View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(title).font(.largeTitle).fontWeight(.bold)
             Spacer()
+            if mode == .day {
+                if look.zooms {
+                    ControlGroup {
+                        Button("Zoom Out", systemImage: "minus.magnifyingglass") { scale = TimelineMath.zoom(scale, by: 1 / 1.5) }.disabled(scale <= TimelineMath.widest)
+                        Button("Zoom In", systemImage: "plus.magnifyingglass") { scale = TimelineMath.zoom(scale, by: 1.5) }.disabled(scale >= TimelineMath.closest)
+                    }
+                    .fixedSize().help("Show more or less of the day at once. Pinching does the same.")
+                }
+                Picker("Look", selection: $look) { ForEach(DayLook.allCases, id: \.self) { Text($0.rawValue) } }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .help("Summary fits the day to the window. The others scroll left to right.")
+            }
             Picker("Show", selection: $mode) { ForEach(Mode.allCases, id: \.self) { Text($0.rawValue) } }.pickerStyle(.segmented).labelsHidden().fixedSize()
             ControlGroup {
                 Button("Earlier", systemImage: "chevron.left") { step(-1) }.help(mode == .day ? "The day before" : "The week before")
@@ -189,6 +214,43 @@ public struct DayScreen: View {
         .padding(.top, 14)
     }
 
+    /// A stretch was dragged over: add it up.
+    private func choose(_ r: Range<Int64>) {
+        (selection, chosen) = (r, nil)
+        Task {
+            let d = try? await Task.detached { [engine] in try engine.day(from: r.lowerBound, to: r.upperBound) }.value
+            // Only if this is still the stretch chosen.
+            if selection == r { chosen = d }
+        }
+    }
+
+    /// The day in the look chosen, scrolling left to right.
+    @ViewBuilder private func timeline(_ d: Day, _ p: DayPictures) -> some View {
+        let window = DayWords.window(d.spans, day: bounds)
+        // A day still going on opens at now; one that is over, at its beginning.
+        let now = bounds.contains(ms(Date())) ? min(ms(Date()), window.upperBound) : nil
+        switch look {
+        case .summary: EmptyView()
+        case .ribbon:
+            LongRibbon(day: d, pictures: p, window: window, ranks: ranks, lit: lit, pointsPerHour: $scale, pointer: pointer, go: $go, start: now, selection: selection, open: open) { choose($0) }
+        case .film:
+            FilmLook(day: d, pictures: p, window: window, ranks: ranks, lit: lit, fromEnd: now != nil, open: open)
+        case .lanes:
+            LanesLook(day: d, pictures: p, window: window, ranks: ranks, lit: lit, pointsPerHour: $scale, pointer: pointer, go: $go, start: now, open: open)
+        case .playhead:
+            PlayheadLook(day: d, pictures: p, window: window, ranks: ranks, lit: lit, pointsPerHour: $scale, pointer: pointer, go: $go, start: now ?? p.shots.first?.moment.takenAt, open: open)
+        }
+    }
+
+    /// The arrow keys: one picture along under the playhead, otherwise a day or a week.
+    private func arrow(_ by: Int) {
+        guard scrolling, look == .playhead, let d = day, let p = pictures else { return step(by) }
+        let times = p.shots.map(\.moment.takenAt)
+        let under = TimelineMath.moment(offset: pointer.offset, pointsPerHour: scale, window: DayWords.window(d.spans, day: bounds))
+        let from = TimelineMath.nearest(under, in: times, within: 300_000).map { times[$0] } ?? under
+        if let i = TimelineMath.step(from: from, by: by, in: times) { go = times[i] }
+    }
+
     private func step(_ by: Int) {
         // Forward only as far as a day or week that has begun: the same test the button is disabled by.
         guard by < 0 || bounds.upperBound <= ms(Date()), let d = calendar.date(byAdding: mode == .day ? .day : .weekOfYear, value: by, to: date) else { return }
@@ -208,12 +270,15 @@ public struct DayScreen: View {
             nights.append(b.upperBound)
         }
         let edges = nights
-        let got = await Task.detached { [engine] () -> (Day?, [Day]) in
+        let wanted = mode == .day && look != .summary
+        let got = await Task.detached { [engine] () -> (Day?, [Day], [Shot]) in
             let whole = try? engine.day(from: b.lowerBound, to: b.upperBound)
-            return (whole, zip(edges, edges.dropFirst()).compactMap { try? engine.day(from: $0, to: $1) })
+            let shots = wanted ? (try? engine.list(filter: Filter(text: "", bundleId: nil, from: b.lowerBound, to: b.upperBound, onlyKept: false, onlyHidden: false), limit: 5000, offset: 0)) ?? [] : []
+            return (whole, zip(edges, edges.dropFirst()).compactMap { try? engine.day(from: $0, to: $1) }, shots)
         }.value
         guard b == bounds else { return }
-        (day, week) = got
+        (day, week) = (got.0, got.1)
+        if wanted { pictures = got.0.map { DayPictures(shots: got.2, spans: $0.spans) } }
     }
 
     static func clock(_ ms: Int64) -> String {
@@ -257,36 +322,7 @@ struct Ribbon: View {
             ZStack(alignment: .topLeading) {
                 Canvas { c, size in
                     let shape = Path(roundedRect: CGRect(x: 0, y: top, width: size.width, height: height - top), cornerRadius: 7)
-                    c.fill(shape, with: .color(Color(nsColor: .quaternaryLabelColor).opacity(0.35)))
-                    // In a call: a line above the stretch.
-                    for s in spans where s.call {
-                        let a = max(x(s.start), 0), b = min(max(x(s.end), a + 1), size.width)
-                        c.fill(Path(roundedRect: CGRect(x: a, y: 0, width: b - a, height: 2.5), cornerRadius: 1.25), with: .color(Color(nsColor: .labelColor).opacity(0.75)))
-                    }
-                    c.clip(to: shape)
-                    for s in spans {
-                        let a = max(x(s.start), 0), b = min(max(x(s.end), a + 1), size.width)
-                        let r = CGRect(x: a, y: top, width: b - a, height: height - top)
-                        let key = DayWords.rowKey(s)
-                        let dim = lit != nil && lit != key
-                        if s.privateTime {
-                            c.fill(Path(r), with: .color(Color(nsColor: .secondaryLabelColor).opacity(dim ? 0.08 : 0.22)))
-                            // Hatched: something was there, and it isn't said what.
-                            var lines = Path()
-                            var at = a - (height - top)
-                            while at < b {
-                                lines.move(to: CGPoint(x: at, y: height))
-                                lines.addLine(to: CGPoint(x: at + height - top, y: top))
-                                at += 6
-                            }
-                            c.drawLayer { l in
-                                l.clip(to: Path(r))
-                                l.stroke(lines, with: .color(Color(nsColor: .secondaryLabelColor).opacity(dim ? 0.15 : 0.45)), lineWidth: 1)
-                            }
-                        } else {
-                            c.fill(Path(r), with: .color(DayPalette.color(ranks[key]).opacity(dim ? 0.18 : 1)))
-                        }
-                    }
+                    RibbonPaint.band(&c, spans: spans, x: x, width: size.width, top: top, bottom: height, ranks: ranks, lit: lit, shape: shape)
                     if let s = selection ?? drag.map({ DayWords.moment(x: min($0.from, $0.to), width: w, window: window)..<DayWords.moment(x: max($0.from, $0.to), width: w, window: window) }) {
                         let r = CGRect(x: x(s.lowerBound), y: top, width: max(x(s.upperBound) - x(s.lowerBound), 1), height: height - top)
                         c.fill(Path(r), with: .color(.accentColor.opacity(0.25)))

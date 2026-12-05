@@ -83,6 +83,10 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   (`Recorder.logActivity`) hands the engine the front browser's windows; `privacy::site_of` keeps the host only, and nothing if
   any window is private, shut out or unread. Away after `awayMinutes` (default 2) unless in a call (`Presence`: a camera on, or
   a microphone held by an app not in `alwaysListening`) or the app in front keeps the display awake. `activity.call` marks calls.
+  Looks (picker in Day; `DayLook`, kept in `dayLook`): Summary fits the day to the window; Ribbon (to scale, pictures pinned),
+  Film (every picture, ribbon as map), Lanes (a row per app or site) and Playhead (big picture under a fixed line) scroll left
+  to right (`Timeline.swift`, arithmetic in `TimelineMath.swift`). `DayPictures` leaves out pictures taken in private time and
+  of background windows. Bands are drawn an hour to a canvas (`TimeBand`), zoom is points per hour (`dayScale`).
   Look at it without the app: `swift run afterimage-checks day <empty dir> <out prefix>` draws a made-up week to PNGs;
   `afterimage-checks presence` prints what the call detection sees right now.
 - When to record (Settings > Capture; `AfterimageKit/RecordWhen.swift`): `RecordWhen.whyNot` (hours, Wi-Fi names, places) is
