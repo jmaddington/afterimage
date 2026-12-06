@@ -124,7 +124,8 @@ Releases: `docs/agents/release.md`. Cargo `strip` must stay off (macOS 27 reject
   and saves them one at a time, oldest first. Room on disk: `waitingGB` (default 20) -> `Config.waiting_max_bytes`.
   Live: `AFTERIMAGE_LIVE=1 AFTERIMAGE_DEFER=1 swift run afterimage-checks seed <dir> ../fixtures`.
 
-- Labs, "Don't use the model on battery" (`batteryWait` -> `Config.battery_wait`): `held()` is also true while on battery
+- Settings, "On battery" (`AppSettings.onBattery`, one picker over `describe` and `batteryWait`): as usual, checks only
+  (describe when plugged in), or "Don't use the model" (`batteryWait` -> `Config.battery_wait`): `held()` is also true while on battery
   (`Engine::set_conditions`, from `Session.onPower` every 5 s), so the same sealing applies until power is back; a search
   is then by words only (no embedding call).
 

@@ -18,8 +18,8 @@ writes, or by meaning. The app is SwiftUI; the engine that hides, saves and sear
   One thing macOS does on its behalf, and only if you ask for it: if you choose places to record at, macOS works out
   where this Mac is with Apple's location service. Afterimage sends nothing itself.
 - **Raw pixels never touch the disk unencrypted.** A capture lives in memory until its secrets have been frosted. One
-  code path writes pictures, and it is only handed the frosted frame. The one exception is two Labs options that are off
-  by default, "Use the model only while I'm away" and "Don't use the model on battery": screenshots taken while you
+  code path writes pictures, and it is only handed the frosted frame. The one exception is two experimental options that are off
+  by default, "Use the model only while I'm away" (Labs) and On battery: "Don't use the model": screenshots taken while you
   work, or while on battery, are then written encrypted
   (AES-256-GCM, the key in your Keychain, this Mac only) to a waiting folder, kept out of the library and search, and
   decrypted only in memory for the same check once you are away or plugged in again. The same goes for text: the index, window titles and
