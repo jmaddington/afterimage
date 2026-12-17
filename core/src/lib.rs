@@ -826,7 +826,10 @@ impl Engine {
         d.drain(..extra);
         drop(d);
         drop(q);
-        waiting::remove(&self.s.root, |e| apps.contains(&e.app));
+        // The library shows waiting pictures: one of a shut-out app must leave the screen now, not at the next look.
+        if waiting::remove(&self.s.root, |e| apps.contains(&e.app)) > 0 {
+            self.s.host.library_changed();
+        }
         let mut p = lock(&self.s.prints);
         for k in gone {
             p.remove(&k);
@@ -1300,7 +1303,9 @@ impl Shared {
             let cut = now_ms() - c.max_age_days as i64 * 86_400_000;
             st.activity_expire(cut)?;
             // A picture never checked is kept no longer than one that was.
-            waiting::remove(&self.root, |e| e.taken_at < cut);
+            if waiting::remove(&self.root, |e| e.taken_at < cut) > 0 {
+                self.host.library_changed();
+            }
         }
         let ids = st.expired(now_ms(), c.max_age_days, c.max_bytes)?;
         if ids.is_empty() {
