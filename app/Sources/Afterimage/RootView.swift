@@ -41,9 +41,6 @@ struct LibraryView: View {
         @Bindable var model = model
         NavigationSplitView {
             Sidebar().navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
-                .safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
-                    Text(Words.version).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(.horizontal, 16).padding(.vertical, 10)
-                }
         } detail: {
             ZStack {
                 if model.place == .day {
@@ -227,17 +224,26 @@ struct Sidebar: View {
             }
         }
         .onCommand(#selector(NSResponder.selectAll(_:))) { if model.place != .day { model.selection = Set(model.shots.map(\.id)) } }
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                Text(Words.bytes(model.stats.bytes)).monospacedDigit()
-                Spacer()
-                if model.stats.pending > 0 {
-                    Text("\(model.stats.pending.formatted()) to describe")
-                } else if model.stats.reindexing > 0 {
-                    Text("\(model.stats.reindexing.formatted()) to re-index").help("Search by meaning is being rebuilt for the search model you chose")
+        // AIDEV-NOTE: one footer with its own background. Two bare insets let the app list show through (seen live).
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(Words.bytes(model.stats.bytes)).monospacedDigit()
+                    Spacer()
+                    if model.stats.pending > 0 {
+                        Text("\(model.stats.pending.formatted()) to describe")
+                    } else if model.stats.reindexing > 0 {
+                        Text("\(model.stats.reindexing.formatted()) to re-index").help("Search by meaning is being rebuilt for the search model you chose")
+                    }
                 }
+                .font(.footnote)
+                Text(Words.version).font(.caption).textSelection(.enabled)
             }
-            .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 10)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.bar)
+            .overlay(alignment: .top) { Divider() }
         }
     }
 }
