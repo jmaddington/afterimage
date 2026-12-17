@@ -65,10 +65,9 @@ struct AppCommands: Commands {
 struct ForgetItems: View {
     let model: AppModel
     var body: some View {
-        Button("The Last 10 Minutes…") { model.confirmForget = .init(title: "the last 10 minutes", seconds: 600) }
-        Button("The Last Hour…") { model.confirmForget = .init(title: "the last hour", seconds: 3600) }
-        Button("Today…") { model.confirmForget = .init(title: "today", seconds: Date().timeIntervalSince(Calendar.current.startOfDay(for: Date()))) }
-        Divider()
-        Button("Everything…") { model.confirmForget = .init(title: "everything", seconds: nil) }
+        ForEach(ForgetSpan.allCases) { span in
+            if span == .today || span == .everything { Divider() }
+            Button(span.menuTitle) { model.confirmForget = span }
+        }
     }
 }

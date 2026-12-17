@@ -28,12 +28,6 @@ enum DateScope: String, CaseIterable, Identifiable {
     }
 }
 
-struct Forget: Identifiable {
-    let title: String
-    let seconds: TimeInterval?
-    var id: String { title }
-}
-
 struct DayGroup: Identifiable {
     let id: Date
     let shots: [Shot]
@@ -75,7 +69,7 @@ extension Shot {
     private var scopeBefore: DateScope?
     var focusSearch = 0
     var confirmDelete: [Int64]?
-    var confirmForget: Forget?
+    var confirmForget: ForgetSpan?
     var problem: String?
 
     private var searchTask: Task<Void, Never>?
@@ -407,11 +401,10 @@ extension Shot {
         }
         run { _ = try $0.delete(ids: ids) }
     }
-    func forget(_ f: Forget) {
+    func forget(_ span: ForgetSpan) {
         open = nil
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let from = f.seconds.map { now - Int64($0 * 1000) } ?? Int64.min
-        run { _ = try $0.forget(from: from, to: f.seconds == nil ? .max : now + 1) }
+        let (from, to) = span.range()
+        run { _ = try $0.forget(from: from, to: to) }
     }
     private func run(_ f: @escaping @Sendable (Engine) throws -> Void) {
         Task {

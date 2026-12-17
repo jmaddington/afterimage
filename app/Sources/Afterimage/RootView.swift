@@ -17,7 +17,7 @@ struct RootView: View {
         .confirmationDialog("Forget \(model.confirmForget?.title ?? "")?", isPresented: .init(get: { model.confirmForget != nil }, set: { if !$0 { model.confirmForget = nil } }), presenting: model.confirmForget) { f in
             Button("Forget", role: .destructive) { model.forget(f) }
         } message: { f in
-            Text(f.seconds == nil ? "Every picture and everything read from it will be deleted, including the ones you kept. This can’t be undone."
+            Text(f == .everything ? "Every picture and everything read from it will be deleted, including the ones you kept. This can’t be undone."
                                   : "Pictures from this time will be deleted, including any you kept. This can’t be undone.")
         }
         .alert("Something went wrong", isPresented: .init(get: { model.problem != nil }, set: { if !$0 { model.problem = nil } })) {
