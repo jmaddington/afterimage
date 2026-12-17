@@ -5,6 +5,7 @@
 //! AIDEV-NOTE: The person may name ONE more address of this Mac on their own network (`extra`); never a public one,
 //! AIDEV-NOTE: never every address at once. The same rules hold there. It is plain http: the token crosses that network.
 //! AIDEV-NOTE: Tools only read what is already saved, which is already redacted. No tool deletes or changes anything.
+//! AIDEV-NOTE: Pictures still waiting for the model (`waiting.rs`, `Engine::waiting_*`) are never listed or shown here.
 
 use crate::store::{Filter, Shot};
 use crate::{Shared, lock};

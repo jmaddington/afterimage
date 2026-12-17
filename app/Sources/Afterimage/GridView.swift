@@ -8,7 +8,7 @@ struct GridView: View {
     private let columns = [GridItem(.adaptive(minimum: 230, maximum: 340), spacing: 18)]
 
     var body: some View {
-        if model.loaded && model.shots.isEmpty {
+        if model.loaded && model.shots.isEmpty && model.waiting.isEmpty {
             empty
         } else {
             GeometryReader { g in
@@ -18,6 +18,11 @@ struct GridView: View {
                     if model.isSearching {
                         ForEach(model.shots) { cell($0) }
                     } else {
+                        if !model.waiting.isEmpty {
+                            Section {
+                                ForEach(model.waiting, id: \.name) { WaitingCell(shot: $0) }
+                            } header: { waitingHeader }
+                        }
                         ForEach(model.groups) { g in
                             Section {
                                 ForEach(g.shots) { cell($0) }
@@ -46,6 +51,16 @@ struct GridView: View {
             }
             }
         }
+    }
+
+    private var waitingHeader: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label("Not Checked for Secrets Yet", systemImage: "hourglass").font(.title2.weight(.semibold))
+            Text("Set aside for the model. Only the built-in rules have hidden anything so far. These stay encrypted, out of search and away from agents until they are checked.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(.top, 10)
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
     }
 
     /// How many pictures fit across, by the same arithmetic the grid uses.
@@ -167,5 +182,52 @@ struct ShotMenu: View {
         }
         Divider()
         Button(targets.count == 1 ? "Delete…" : "Delete \(targets.count) Pictures…", role: .destructive) { model.askDelete(targets) }
+    }
+}
+
+/// A picture still waiting for the model's secret check: looked at in memory, never opened, selected or searched.
+struct WaitingCell: View {
+    let shot: WaitingShot
+    @Environment(AppModel.self) private var model
+    @State private var look: WaitingLook?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                if let look {
+                    Image(decorative: look.image, scale: 1).resizable().interpolation(.high)
+                        .aspectRatio(Double(look.preview.width) / Double(max(look.preview.height, 1)), contentMode: .fit)
+                } else {
+                    Rectangle().fill(.quaternary).aspectRatio(16 / 10, contentMode: .fit)
+                        .overlay { if failed { Image(systemName: "lock").foregroundStyle(.secondary) } else { ProgressView().controlSize(.small) } }
+                }
+            }
+            .clipShape(.rect(cornerRadius: 10))
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.orange.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])) }
+            .overlay(alignment: .bottomLeading) {
+                Label("Not checked yet", systemImage: "hourglass").font(.caption.weight(.medium))
+                    .padding(.horizontal, 8).padding(.vertical, 4).glassEffect(.regular, in: .capsule).padding(7)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if let b = look?.preview.bundleId, !b.isEmpty { AppIcon(bundleId: b, size: 15).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 } }
+                Text(headline).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 6)
+                Text(date.formatted(date: .omitted, time: .shortened)).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+            }
+            .font(.callout)
+        }
+        .task(id: shot.name) {
+            look = await model.look(at: shot)
+            failed = look == nil
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Not checked for secrets yet, \(headline), \(date.formatted(date: .abbreviated, time: .shortened))")
+        .help("Waiting for the model to check it for secrets. Only the built-in rules have hidden anything so far. It isn't in search or shared with agents until it's checked.")
+    }
+    private var date: Date { Date(timeIntervalSince1970: Double(shot.takenAt) / 1000) }
+    private var headline: String {
+        guard let p = look?.preview else { return "Waiting" }
+        return p.windowTitle.isEmpty ? p.appName : p.windowTitle
     }
 }
