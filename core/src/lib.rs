@@ -114,6 +114,33 @@ pub struct Frame {
     pub context: Vec<TextLine>,
 }
 
+/// A picture set aside, sealed, still waiting for the model's secret check. Only when and which app's hash: nothing in
+/// it was read from the picture.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WaitingShot {
+    /// Its file name in the waiting store; what `waiting_preview` takes.
+    pub name: String,
+    pub taken_at: i64,
+}
+
+/// A small look at a waiting picture: opened in memory, frosted by the rules alone, never written anywhere.
+#[derive(uniffi::Record)]
+pub struct WaitingPreview {
+    pub name: String,
+    pub taken_at: i64,
+    pub app_name: String,
+    pub bundle_id: String,
+    /// What the rules left of them; the model hasn't read them.
+    pub window_title: String,
+    pub url: String,
+    /// Packed RGBA, `width * 4` a row.
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// How many places the rules frosted.
+    pub hidden: u32,
+}
+
 /// How a display or window compares with the last look at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum Newness {
@@ -538,6 +565,73 @@ impl Engine {
         Ok(lock(&self.s.store).list(&filter, limit, offset)?)
     }
 
+    /// Pictures set aside for the model, newest first, as far as `filter` can say from the outside. Text, kept, hidden
+    /// and display can't be known without opening them, so with any of those set there are none.
+    // AIDEV-NOTE: privacy-critical. Read from file names only (time, app hash). Never offered to MCP or search.
+    pub fn waiting_list(&self, filter: Filter, limit: u32) -> Vec<WaitingShot> {
+        if !filter.text.trim().is_empty() || filter.only_kept || filter.only_hidden || filter.display.is_some() {
+            return Vec::new();
+        }
+        let app = filter.bundle_id.as_deref().map(waiting::app);
+        let mut v: Vec<WaitingShot> = waiting::list(&self.s.root)
+            .into_iter()
+            .filter(|e| filter.from.is_none_or(|f| e.taken_at >= f) && filter.to.is_none_or(|t| e.taken_at < t) && app.is_none_or(|a| e.app == a))
+            .filter_map(|e| Some(WaitingShot { name: e.path.file_name()?.to_str()?.to_owned(), taken_at: e.taken_at }))
+            .collect();
+        v.reverse();
+        v.truncate(limit as usize);
+        v
+    }
+
+    /// Open one waiting picture in memory and hand back a small copy with what the rules find frosted over.
+    // AIDEV-NOTE: privacy-critical. For the person's own eyes in the app: the model hasn't checked it, so the app
+    // AIDEV-NOTE: must say so. Nothing is written, logged or remembered here, and the picture stays waiting.
+    pub fn waiting_preview(&self, name: String, max_edge: u32) -> Result<WaitingPreview, EngineError> {
+        let gone = || EngineError::Failed("That picture is no longer waiting".into());
+        // Only a name the store lists: never a path from outside.
+        let e = waiting::list(&self.s.root).into_iter().find(|e| e.path.file_name().and_then(|n| n.to_str()) == Some(name.as_str())).ok_or_else(gone)?;
+        let st = self.s.host.unstash(e.path.to_string_lossy().into_owned()).map_err(|_| gone())?;
+        let rest: waiting::Rest = serde_json::from_slice(&st.rest).map_err(|_| EngineError::Failed("That picture couldn't be read".into()))?;
+        if st.width == 0 || st.height == 0 || (st.stride as usize) < st.width as usize * 4 || st.rgba.len() < st.stride as usize * st.height as usize {
+            return Err(EngineError::Failed("That picture couldn't be read".into()));
+        }
+        let f = Frame { rgba: Vec::new(), width: st.width, height: st.height, stride: st.stride, lines: rest.lines, moment: rest.moment, display_key: rest.display_key, covers: rest.covers, context: rest.context };
+        let Laid { all, shown, mut hits, .. } = lay_out(&f);
+        // What other pictures gave away is hidden here too.
+        let recent: Vec<String> = lock(&self.s.recent_secrets).iter().cloned().collect();
+        for v in recent {
+            for (line, range) in detect::find_secret(&all, &v) {
+                hits.push(Hit { line, range, kind: SecretKind::Other, why: "repeated" });
+            }
+        }
+        detect::extend_wrapped(&all, &mut hits);
+        propagate(&all, &mut hits);
+        detect::snap(&all, &mut hits);
+        let mut rects: Vec<Rect> = f.covers.iter().map(|c| c.rect).collect();
+        rects.extend(hits.iter().filter(|h| h.line < shown).map(|h| detect::hit_rect(&f.lines[h.line], &h.range)));
+        rects.dedup();
+        let (mut rgba, width, height) = waiting::shrink(&st.rgba, st.width, st.height, st.stride, max_edge);
+        drop(st);
+        redact::frost(&mut rgba, width as usize, height as usize, width as usize * 4, &rects);
+        let values = secret_values(&all, &hits);
+        let text = |i: usize| {
+            let masked = detect::mask(&all[i].text, &hits.iter().filter(|h| h.line == i).map(|h| h.range.clone()).collect::<Vec<_>>());
+            values.iter().fold(detect::mask_text(&masked), |t, v| t.replace(v.as_str(), "[hidden]"))
+        };
+        Ok(WaitingPreview {
+            name,
+            taken_at: f.moment.taken_at,
+            app_name: f.moment.app_name.clone(),
+            bundle_id: f.moment.bundle_id.clone(),
+            window_title: text(shown),
+            url: text(shown + 1),
+            rgba,
+            width,
+            height,
+            hidden: rects.len() as u32,
+        })
+    }
+
     /// Keyword search, plus meaning when `semantic` and the embedding model answers in time.
     pub fn search(&self, filter: Filter, semantic: bool, limit: u32) -> Result<Vec<Shot>, EngineError> {
         self.s.search(filter, semantic, limit)
@@ -732,7 +826,10 @@ impl Engine {
         d.drain(..extra);
         drop(d);
         drop(q);
-        waiting::remove(&self.s.root, |e| apps.contains(&e.app));
+        // The library shows waiting pictures: one of a shut-out app must leave the screen now, not at the next look.
+        if waiting::remove(&self.s.root, |e| apps.contains(&e.app)) > 0 {
+            self.s.host.library_changed();
+        }
         let mut p = lock(&self.s.prints);
         for k in gone {
             p.remove(&k);
@@ -1206,7 +1303,9 @@ impl Shared {
             let cut = now_ms() - c.max_age_days as i64 * 86_400_000;
             st.activity_expire(cut)?;
             // A picture never checked is kept no longer than one that was.
-            waiting::remove(&self.root, |e| e.taken_at < cut);
+            if waiting::remove(&self.root, |e| e.taken_at < cut) > 0 {
+                self.host.library_changed();
+            }
         }
         let ids = st.expired(now_ms(), c.max_age_days, c.max_bytes)?;
         if ids.is_empty() {
@@ -2376,6 +2475,59 @@ mod tests {
         saved.sort();
         assert_eq!(saved.iter().map(|x| x.1).collect::<Vec<_>>(), [1000, 1001, 1002, 1003, 1004, 1005, 5000]);
         e.shutdown();
+    }
+
+    #[test]
+    fn a_picture_put_aside_can_be_seen_with_the_rules_hiding_and_nothing_written() {
+        let d = tempfile::tempdir().unwrap();
+        let e = Engine::new(d.path().to_string_lossy().into(), Config { defer_ai: true, ..config(false) }, Arc::new(FakeHost(Default::default()))).unwrap();
+        let mut f = frame(1000);
+        f.moment.bundle_id = "com.Example.App".into();
+        f.moment.app_name = "Example".into();
+        e.ingest(f);
+        e.ingest(frame(2000));
+        wait(|| e.status().waiting == 2);
+        let files = || walkdir(d.path());
+        let before = files();
+        let all = e.waiting_list(Filter::default(), 10);
+        assert_eq!(all.iter().map(|w| w.taken_at).collect::<Vec<_>>(), [2000, 1000], "newest first");
+        let mine = e.waiting_list(Filter { bundle_id: Some("com.example.app".into()), ..Default::default() }, 10);
+        assert_eq!(mine.iter().map(|w| w.taken_at).collect::<Vec<_>>(), [1000]);
+        assert_eq!(e.waiting_list(Filter { from: Some(1500), to: Some(3000), ..Default::default() }, 10).len(), 1);
+        // Not searchable, not kept, never holding anything found: none of those places show them.
+        for f in [Filter { text: "hello".into(), ..Default::default() }, Filter { only_kept: true, ..Default::default() }, Filter { only_hidden: true, ..Default::default() }, Filter { display: Some("d".into()), ..Default::default() }] {
+            assert!(e.waiting_list(f, 10).is_empty());
+        }
+        let p = e.waiting_preview(mine[0].name.clone(), 50).unwrap();
+        assert_eq!((p.width, p.height, p.rgba.len()), (50, 50, 50 * 50 * 4));
+        assert_eq!((p.taken_at, p.app_name.as_str(), p.bundle_id.as_str()), (1000, "Example", "com.Example.App"));
+        assert!(!p.window_title.contains("hunter22") && !p.url.contains("hunter22"), "{} {}", p.window_title, p.url);
+        assert!(p.hidden >= 2, "the rules found the password and its repeat");
+        // The password's line, at half height, is frosted; the corner is as it was.
+        let px = |x: u32, y: u32| &p.rgba[((y * p.width + x) * 4) as usize..((y * p.width + x) * 4 + 4) as usize];
+        assert_eq!(px(0, 0), &[200; 4]);
+        assert!((15..40).any(|x| px(x, 27) != [200, 200, 200, 200]));
+        assert_eq!(files(), before, "a preview writes nothing");
+        // Only a picture that is waiting can be asked for.
+        for bad in ["../library.sqlite", "nope.aimg", ""] {
+            assert!(e.waiting_preview(bad.into(), 50).is_err());
+        }
+        e.forget(0, 1500).unwrap();
+        assert!(e.waiting_preview(mine[0].name.clone(), 50).is_err());
+        e.shutdown();
+    }
+    fn walkdir(d: &std::path::Path) -> Vec<(PathBuf, u64)> {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                v.extend(walkdir(&p));
+            } else if !p.to_string_lossy().contains("sqlite") {
+                v.push((p.clone(), e.metadata().map_or(0, |m| m.len())));
+            }
+        }
+        v.sort();
+        v
     }
 
     #[test]

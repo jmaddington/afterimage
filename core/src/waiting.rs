@@ -112,9 +112,59 @@ pub fn over(entries: &[Entry], cap: u64) -> Vec<PathBuf> {
     out
 }
 
+/// A small copy of a picture, each pixel the average of the ones it stands for. Returns (rgba, width, height), packed.
+pub fn shrink(rgba: &[u8], width: u32, height: u32, stride: u32, max_edge: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h, st) = (width as usize, height as usize, stride as usize);
+    let edge = w.max(h).max(1);
+    let k = (max_edge.max(1) as f64 / edge as f64).min(1.0);
+    let (ow, oh) = (((w as f64 * k).round() as usize).max(1), ((h as f64 * k).round() as usize).max(1));
+    let mut out = vec![0u8; ow * oh * 4];
+    for oy in 0..oh {
+        let (y0, y1) = (oy * h / oh, ((oy + 1) * h / oh).max(oy * h / oh + 1).min(h));
+        for ox in 0..ow {
+            let (x0, x1) = (ox * w / ow, ((ox + 1) * w / ow).max(ox * w / ow + 1).min(w));
+            let mut sum = [0u32; 4];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = y * st + x * 4;
+                    for c in 0..4 {
+                        sum[c] += rgba[p + c] as u32;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            let o = (oy * ow + ox) * 4;
+            for c in 0..4 {
+                out[o + c] = (sum[c] / n) as u8;
+            }
+        }
+    }
+    (out, ow as u32, oh as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shrinking_averages_and_keeps_the_shape() {
+        // 4x2, stride padded to 5 pixels: left half black, right half white.
+        let mut px = vec![0u8; 5 * 4 * 2];
+        for y in 0..2 {
+            for x in 2..4 {
+                px[y * 20 + x * 4..y * 20 + x * 4 + 4].copy_from_slice(&[255; 4]);
+            }
+            // Padding past the width is never read.
+            px[y * 20 + 16..y * 20 + 20].copy_from_slice(&[9; 4]);
+        }
+        let (out, w, h) = shrink(&px, 4, 2, 20, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, [0, 0, 0, 0, 255, 255, 255, 255]);
+        // Already small: kept as it is, packed.
+        let (same, w, h) = shrink(&px, 4, 2, 20, 100);
+        assert_eq!((w, h, same.len()), (4, 2, 32));
+        assert_eq!(&same[8..12], &[255; 4]);
+    }
 
     #[test]
     fn a_file_name_says_when_and_a_hash_of_which_app_and_no_more() {

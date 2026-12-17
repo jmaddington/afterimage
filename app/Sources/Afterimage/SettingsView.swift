@@ -379,7 +379,7 @@ private struct StorageSettings: View {
                 }
             } footer: { Text("The oldest go first. Pictures you keep are never removed automatically and don’t count toward the limit.").foregroundStyle(.secondary) }
             Section {
-                Button("Forget Everything…", role: .destructive) { model.confirmForget = .init(title: "everything", seconds: nil); NSApp.activate() }
+                Button("Forget Everything…", role: .destructive) { model.confirmForget = .everything; NSApp.activate() }
             }
         }
         .formStyle(.grouped)

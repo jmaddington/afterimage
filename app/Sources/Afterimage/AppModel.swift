@@ -28,10 +28,9 @@ enum DateScope: String, CaseIterable, Identifiable {
     }
 }
 
-struct Forget: Identifiable {
-    let title: String
-    let seconds: TimeInterval?
-    var id: String { title }
+struct WaitingLook: @unchecked Sendable {
+    let image: CGImage
+    let preview: WaitingPreview
 }
 
 struct DayGroup: Identifiable {
@@ -55,6 +54,11 @@ extension Shot {
     private let host: ImageHost
 
     var shots: [Shot] = []
+    /// Pictures set aside for the model's secret check, newest first. Shown, marked, never openable or searchable.
+    var waiting: [WaitingShot] = []
+    /// Their small looks, rules-frosted, in memory only. Pruned to `waiting` on every reload.
+    // AIDEV-NOTE: privacy-critical. Never written to disk or a shared cache: these haven't been through the model.
+    private(set) var waitingLooks: [String: WaitingLook] = [:]
     var groups: [DayGroup] = []
     var apps: [AppCount] = []
     /// Displays that have pictures; shown in the sidebar when there is more than one.
@@ -75,7 +79,7 @@ extension Shot {
     private var scopeBefore: DateScope?
     var focusSearch = 0
     var confirmDelete: [Int64]?
-    var confirmForget: Forget?
+    var confirmForget: ForgetSpan?
     var problem: String?
 
     private var searchTask: Task<Void, Never>?
@@ -321,6 +325,12 @@ extension Shot {
                     searching ? try engine.search(filter: f, semantic: false, limit: 200) : try engine.list(filter: f, limit: n, offset: 0)
                 }.value
                 show(first)
+                let w = searching ? [] : await Task.detached { [engine] in engine.waitingList(filter: f, limit: 200) }.value
+                if g == generation {
+                    waiting = w
+                    let names = Set(w.map(\.name))
+                    waitingLooks = waitingLooks.filter { names.contains($0.key) }
+                }
                 let side = try await Task.detached { [engine] in (try engine.apps(), try engine.stats(), try engine.displays()) }.value
                 if g == generation {
                     (apps, stats, displays) = side
@@ -336,6 +346,20 @@ extension Shot {
             } catch { problem = error.localizedDescription }
             if g == generation { self.searching = false }
         }
+    }
+
+    /// Open a waiting picture in memory for its small look. Nil when it has just been checked, forgotten or can't be read.
+    func look(at w: WaitingShot) async -> WaitingLook? {
+        if let l = waitingLooks[w.name] { return l }
+        let name = w.name
+        let look: WaitingLook? = await Task.detached { [engine] in
+            guard let p = try? engine.waitingPreview(name: name, maxEdge: 720),
+                  let i = Pixels.image(Bitmap(data: p.rgba, width: Int(p.width), height: Int(p.height), stride: Int(p.width) * 4)) else { return nil }
+            return WaitingLook(image: i, preview: p)
+        }.value
+        // Still waiting by the time it opened: otherwise let it go.
+        if let look, waiting.contains(where: { $0.name == name }) { waitingLooks[name] = look }
+        return look
     }
 
     static func group(_ s: [Shot]) -> [DayGroup] {
@@ -407,11 +431,10 @@ extension Shot {
         }
         run { _ = try $0.delete(ids: ids) }
     }
-    func forget(_ f: Forget) {
+    func forget(_ span: ForgetSpan) {
         open = nil
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let from = f.seconds.map { now - Int64($0 * 1000) } ?? Int64.min
-        run { _ = try $0.forget(from: from, to: f.seconds == nil ? .max : now + 1) }
+        let (from, to) = span.range()
+        run { _ = try $0.forget(from: from, to: to) }
     }
     private func run(_ f: @escaping @Sendable (Engine) throws -> Void) {
         Task {

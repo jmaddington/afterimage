@@ -7,6 +7,9 @@ public struct Bitmap: Sendable {
     public var width: Int
     public var height: Int
     public var stride: Int
+    public init(data: Data, width: Int, height: Int, stride: Int) {
+        (self.data, self.width, self.height, self.stride) = (data, width, height, stride)
+    }
 }
 
 public enum Pixels {
