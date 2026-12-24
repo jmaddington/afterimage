@@ -205,6 +205,12 @@ private struct IntelligenceSettings: View {
             Section {
                 Toggle("Describe pictures", isOn: $settings.describes)
                 LabeledContent("Search model") { ModelPicker(models: models, vision: false, selection: $settings.embedModel).labelsHidden() }
+                if model.stats.givenUp > 0 {
+                    LabeledContent("\(Words.count(Int(model.stats.givenUp), "picture", "pictures")) couldn’t be described") {
+                        Button("Describe Again") { model.describeAgain() }
+                    }
+                    .help("The model failed three times on these. They are tried again on their own when you choose another model.")
+                }
             } footer: {
                 Text("Descriptions and search by meaning are made after secrets are hidden. The model is released after five idle minutes.").foregroundStyle(.secondary)
             }

@@ -389,7 +389,11 @@ extension Shot {
         let kept = !shots.filter { target.contains($0.id) }.allSatisfy(\.kept)
         run { try $0.setKept(ids: Array(target), kept: kept) }
     }
-    func askDelete(_ ids: Set<Int64>? = nil) {
+    /// Put undescribed pictures back in the queue: these, or every one the model gave up on.
+    func describeAgain(_ ids: Set<Int64> = []) {
+        run { _ = try $0.describeAgain(ids: Array(ids)) }
+    }
+        func askDelete(_ ids: Set<Int64>? = nil) {
         let t = ids ?? selection
         if !t.isEmpty { confirmDelete = Array(t) }
     }

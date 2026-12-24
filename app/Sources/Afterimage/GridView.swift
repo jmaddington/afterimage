@@ -158,6 +158,7 @@ struct ShotMenu: View {
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: shot.path)]) }
         Divider()
         Button(shot.kept ? "Don’t Keep" : "Keep") { model.toggleKept(targets) }
+        if !shot.indexed { Button("Describe Again") { model.describeAgain(targets) } }
         if !shot.moment.bundleId.isEmpty {
             Button(excluded ? "\(shot.moment.appName) Is Excluded" : "Never Capture \(shot.moment.appName)") { settings.excludedApps.append(shot.moment.bundleId) }.disabled(excluded)
         }
