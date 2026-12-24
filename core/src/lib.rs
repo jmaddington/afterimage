@@ -314,6 +314,11 @@ struct Shared {
     slots: Mutex<HashMap<String, (Instant, u32)>>,
     /// Pictures being described right now, so two describers never take the same one. Lock order: this, then store.
     describing_ids: Mutex<HashSet<i64>>,
+    /// Pictures whose description the model refused, set aside until another tells picture from model (`Suspects`).
+    describe_suspects: Mutex<Suspects>,
+    /// The same for vectors, with how many times each picture's has been refused while others were made. RAM only.
+    embed_suspects: Mutex<Suspects>,
+    embed_refused: Mutex<HashMap<i64, u32>>,
     /// Why pictures aren't being set aside though they should be. Empty: nothing is wrong.
     waiting_trouble: Mutex<String>,
 }
@@ -364,7 +369,7 @@ impl Engine {
             hasher: RandomState::new(), forgotten: Default::default(), loaded_by_us: Default::default(),
             last_lm_use: Mutex::new(Instant::now()), lm_state: Mutex::new(LmState::Unknown), links: Default::default(),
             discarded: AtomicU64::new(0), reason: Default::default(), busy: AtomicBool::new(false),
-            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_away: AtomicBool::new(false), waiting_trouble: Default::default(), slots: Default::default(), describing_ids: Default::default(), timed: Default::default(),
+            describing: AtomicBool::new(false), idle: AtomicBool::new(false), put_off: Mutex::new(Instant::now()), on_power: AtomicBool::new(true), calm: AtomicBool::new(true), pages: Default::default(), outlets: Default::default(), question: AtomicU64::new(now_ms() as u64), mcp: Default::default(), now_doing: Default::default(), recent_secrets: Default::default(), dropped: Default::default(), cleared: Default::default(), waiting_tries: Default::default(), waiting_put_off: Mutex::new(Instant::now()), waiting_away: AtomicBool::new(false), waiting_trouble: Default::default(), slots: Default::default(), describing_ids: Default::default(), describe_suspects: Default::default(), embed_suspects: Default::default(), embed_refused: Default::default(), timed: Default::default(),
         });
         for (name, f) in [("afterimage-save", save_loop as fn(Arc<Shared>)), ("afterimage-index", index_loop)] {
             let s = s.clone();
@@ -389,6 +394,10 @@ impl Engine {
         };
         if changed {
             lock(&self.s.clean).clear();
+            // Another model or server may manage what the last one couldn't.
+            if let Err(e) = store.describe_again(&[]) {
+                log::error!("pictures given up on couldn't be queued again: {e} [AIMG-REDESCRIBE]");
+            }
         }
         if !config.developer {
             lock(&self.s.timed).clear();
@@ -639,6 +648,15 @@ impl Engine {
     pub fn displays(&self) -> Result<Vec<AppCount>, EngineError> {
         Ok(lock(&self.s.store).displays()?)
     }
+    /// Queue undescribed pictures again with their tries cleared: `ids`, or every one given up on when empty.
+    pub fn describe_again(&self, ids: Vec<i64>) -> Result<u64, EngineError> {
+        let n = lock(&self.s.store).describe_again(&ids)?;
+        if n > 0 {
+            self.s.host.library_changed();
+        }
+        Ok(n)
+    }
+
     pub fn stats(&self) -> Result<Stats, EngineError> {
         let model = lock(&self.s.config).embed_model.clone();
         let store = lock(&self.s.store);
@@ -1632,6 +1650,35 @@ const RECENT_PER_FRAME: usize = 64;
 /// Secrets found in windows photographed on their own. Two lists, each bounded by itself, newest last.
 // AIDEV-NOTE: kept apart so neither kind can crowd out the other: `shaped` is what the rules find whole wherever it
 // AIDEV-NOTE: stands (a flood of key-shaped strings lands here); `plain` is what only a label, the model or a field gave away.
+/// Tells a picture the model can't handle from a model that can't handle anything, without counting either wrongly.
+/// A picture refused by the model (an HTTP error or a time-out, `LmError::Model`) is set aside, and the next picture
+/// decides: made fine, and the refusal counts against the one set aside; refused too, and it was the model (an
+/// outage, a router with no backend) and nothing counts.
+// AIDEV-NOTE: before this, an outage used up every try of every picture it reached (afterimage-ocx: 917 in one day).
+#[derive(Default)]
+struct Suspects {
+    ids: HashSet<i64>,
+}
+impl Suspects {
+    /// `id` was refused. True if another picture had been too: the model is at fault, and all are let back in.
+    fn refused(&mut self, id: i64) -> bool {
+        if self.ids.is_empty() || self.ids.contains(&id) {
+            self.ids.insert(id);
+            false
+        } else {
+            self.ids.clear();
+            true
+        }
+    }
+    /// Another picture went through: the ones set aside were at fault. They come back, to be counted.
+    fn cleared(&mut self) -> Vec<i64> {
+        self.ids.drain().collect()
+    }
+    fn passed_over(&self) -> Vec<i64> {
+        self.ids.iter().copied().collect()
+    }
+}
+
 #[derive(Default)]
 struct Recent {
     plain: VecDeque<String>,
@@ -1889,7 +1936,7 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
     }
     let (shot, body, _mine) = {
         let mut taken = lock(&s.describing_ids);
-        let ids: Vec<i64> = taken.iter().copied().collect();
+        let ids: Vec<i64> = taken.iter().copied().chain(lock(&s.describe_suspects).passed_over()).collect();
         let Some((shot, body)) = lock(&s.store).next_pending(&ids).map_err(|e| e.to_string())? else { return Ok(false) };
         taken.insert(shot.id);
         let id = shot.id;
@@ -1941,6 +1988,13 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
             // Gave way: nothing is wrong with the picture, so it isn't counted against it.
             Err(lm::LmError::Yielded) => return yielded(),
             Err(e @ lm::LmError::Offline) => return Err(e.to_string()),
+            // Refused: this picture, or the model? The next picture says (`Suspects`).
+            Err(e @ lm::LmError::Model(_)) => {
+                if lock(&s.describe_suspects).refused(shot.id) {
+                    *lock(&s.put_off) = Instant::now() + Duration::from_secs(60);
+                }
+                return Err(e.to_string());
+            }
             Err(e) => return Err(fail(e.to_string())),
         };
         let known = known(s);
@@ -1969,8 +2023,16 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
     let known = known(s);
     let (d, more) = (hide_known(&known, &d), hide_known(&known, &more));
     let tags: Vec<String> = tags.iter().map(|t| hide_known(&known, t)).collect();
+    // AIDEV-NOTE: a vector that couldn't be made here is left unstamped (no model named), so the re-embed pass makes it.
+    // AIDEV-NOTE: Stamped with the model, it was never made again and search by meaning skipped it (afterimage-adi).
     let emb = if c.embed_model.is_empty() { None } else { embed_shot(s, &l, &c, &shot, &d, &body).ok() };
-    lock(&s.store).finish_index(shot.id, &d, &more, &tags, emb.as_deref(), &c.embed_model, &c.model).map_err(|e| e.to_string())
+    let emb_model = if emb.is_some() { c.embed_model.as_str() } else { "" };
+    let done = lock(&s.store).finish_index(shot.id, &d, &more, &tags, emb.as_deref(), emb_model, &c.model).map_err(|e| e.to_string())?;
+    let blamed = lock(&s.describe_suspects).cleared();
+    for id in blamed {
+        let _ = lock(&s.store).bump_attempts(id);
+    }
+    Ok(done)
 }
 
 /// The idle pass: while nobody is at the Mac, a second model writes a fuller account of one saved picture.
@@ -2102,11 +2164,16 @@ fn deepen_one(s: &Shared) -> Result<bool, String> {
 
 /// What a picture is, as one piece of text for the embedding model.
 fn embed_shot(s: &Shared, l: &lm::Lm, c: &Config, shot: &Shot, description: &str, body: &str) -> Result<Vec<f32>, lm::LmError> {
+    s.ensure(l, &c.embed_model, 2048)?;
+    embed_loaded(s, l, c, shot, description, body)
+}
+
+/// `embed_shot` once the model is known to be loaded.
+fn embed_loaded(s: &Shared, l: &lm::Lm, c: &Config, shot: &Shot, description: &str, body: &str) -> Result<Vec<f32>, lm::LmError> {
     let style = lm::embed_style(&c.embed_model);
     // A full account mustn't crowd the picture's own words out of what is embedded.
     let description: String = description.chars().take(1500).collect();
     let head: String = format!("{}{} {} {}\n{}", style.document, shot.moment.app_name, shot.moment.window_title, description, body).chars().take(3500).collect();
-    s.ensure(l, &c.embed_model, 2048)?;
     let started = Instant::now();
     let r = l.embed(&c.embed_model, &head, 30);
     s.timed("embed", started, r.is_ok(), &c.embed_model, "", shot.width as u64 * shot.height as u64, body.lines().count(), 1);
@@ -2124,14 +2191,41 @@ fn reembed_one(s: &Shared) -> Result<bool, String> {
     if !allowed || c.embed_model.is_empty() || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty() {
         return Ok(false);
     }
-    let Some((shot, body)) = lock(&s.store).next_stale(&c.embed_model).map_err(|e| e.to_string())? else { return Ok(false) };
+    let passed = lock(&s.embed_suspects).passed_over();
+    let Some((shot, body)) = lock(&s.store).next_stale(&c.embed_model, &passed).map_err(|e| e.to_string())? else { return Ok(false) };
     let (l, tape) = s.taped(&c);
     let l = l.map_err(|e| e.to_string())?;
-    let r = embed_shot(s, &l, &c, &shot, &shot.description, &body);
+    // Can't be loaded: nothing to do with this picture. Tried again later, nothing marked.
+    let loaded = s.ensure(&l, &c.embed_model, 2048);
+    // Ok(None): loaded, and this picture was refused.
+    let r = loaded.and_then(|_| match embed_loaded(s, &l, &c, &shot, &shot.description, &body) {
+        Ok(e) => Ok(Some(e)),
+        Err(lm::LmError::Model(_)) => Ok(None),
+        Err(e) => Err(e),
+    });
     s.note(devlog::about(take(&tape), shot.id, &|t| hide_known(&known(s), t)));
     *lock(&s.last_lm_use) = Instant::now();
     match r {
-        Ok(e) => lock(&s.store).set_embedding(shot.id, Some(&e), &c.embed_model).map(|_| true).map_err(|e| e.to_string()),
+        Ok(Some(e)) => {
+            lock(&s.store).set_embedding(shot.id, Some(&e), &c.embed_model).map_err(|e| e.to_string())?;
+            // AIDEV-NOTE: a picture refused while others are made gives up after three such refusals (afterimage-8am).
+            let blamed = lock(&s.embed_suspects).cleared();
+            let mut refused = lock(&s.embed_refused);
+            for id in blamed {
+                let n = refused.entry(id).or_insert(0);
+                *n += 1;
+                if *n >= 3 {
+                    refused.remove(&id);
+                    lock(&s.store).set_embedding(id, None, &c.embed_model).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(true)
+        }
+        // Loaded, and this one refused: set aside while the next decides whose fault it was.
+        Ok(None) => {
+            lock(&s.embed_suspects).refused(shot.id);
+            Err(format!("the embedding model refused picture {}", shot.id))
+        }
         // Not there to ask: try again later, and don't mark anything.
         Err(e @ (lm::LmError::Offline | lm::LmError::Model(_))) => Err(e.to_string()),
         // It answered and had nothing usable for this one: move on.
@@ -3482,6 +3576,67 @@ mod tests {
         assert!(a.call("tools/call", serde_json::json!({"name": "delete_everything", "arguments": {}}))["error"]["message"].is_string());
         assert_eq!(a.call("nonsense", serde_json::json!({}))["error"]["code"], -32601);
         assert_eq!(e.stats().unwrap().count, 5);
+        e.shutdown();
+    }
+
+    #[test]
+    fn a_refusal_counts_against_a_picture_only_when_the_next_one_goes_through() {
+        let mut s = Suspects::default();
+        // An outage: two pictures refused in turn. Neither is blamed, and both are let back in.
+        assert!(!s.refused(1));
+        assert_eq!(s.passed_over(), [1]);
+        assert!(s.refused(2));
+        assert!(s.passed_over().is_empty() && s.cleared().is_empty());
+        // One bad picture: refused, then another goes through. It alone is blamed.
+        assert!(!s.refused(3));
+        assert!(!s.refused(3), "the same picture again is no outage");
+        assert_eq!(s.cleared(), [3]);
+        assert!(s.passed_over().is_empty());
+    }
+
+    #[test]
+    fn a_vector_that_could_not_be_made_while_describing_is_made_later() {
+        let d = tempfile::tempdir().unwrap();
+        let both = r#"{"findings":[],"description":"a page about otters","tags":["otters"]}"#;
+        // LM Studio has no such embedding model: the description is written, the vector can't be.
+        let c = Config { lm_url: fake_lm(both, 200), embed_model: "gone-for-now".into(), describe: DescribeWhen::Always, ..config(true) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c.clone(), Arc::new(FakeHost(Default::default()))).unwrap();
+        let mut f = frame(1000);
+        f.lines.truncate(1);
+        f.moment.window_title = "t".into();
+        f.moment.url.clear();
+        e.ingest(f);
+        wait(|| e.stats().unwrap().count == 1 && e.stats().unwrap().pending == 0);
+        // Not taken for done: it is still owed a vector, and the re-embed pass keeps it (it can't be loaded either).
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(e.stats().unwrap().reindexing, 1);
+        // The model is back (here, under a name LM Studio has): the vector is made and search by meaning finds it.
+        e.set_config(Config { embed_model: "model-a".into(), ..c });
+        wait(|| e.stats().unwrap().reindexing == 0);
+        assert_eq!(e.search(Filter { text: "zzz nothing in words".into(), ..Default::default() }, true, 5).unwrap().len(), 1);
+        e.shutdown();
+    }
+
+    #[test]
+    fn changing_the_description_model_gives_pictures_given_up_on_another_go() {
+        let d = tempfile::tempdir().unwrap();
+        let e = Engine::new(d.path().to_string_lossy().into(), config(false), Arc::new(FakeHost(Default::default()))).unwrap();
+        e.ingest(frame(1000));
+        wait(|| e.stats().unwrap().count == 1);
+        let id = e.list(Filter::default(), 1, 0).unwrap()[0].id;
+        for _ in 0..3 {
+            lock(&e.s.store).bump_attempts(id).unwrap();
+        }
+        assert_eq!((e.stats().unwrap().pending, e.stats().unwrap().given_up), (0, 1));
+        e.set_config(config(false));
+        assert_eq!(e.stats().unwrap().given_up, 1, "nothing changed, nothing retried");
+        e.set_config(Config { model: "another".into(), ..config(false) });
+        assert_eq!((e.stats().unwrap().pending, e.stats().unwrap().given_up), (1, 0));
+        for _ in 0..3 {
+            lock(&e.s.store).bump_attempts(id).unwrap();
+        }
+        assert_eq!(e.describe_again(vec![]).unwrap(), 1);
+        assert_eq!(e.stats().unwrap().given_up, 0);
         e.shutdown();
     }
 

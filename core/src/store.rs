@@ -195,6 +195,9 @@ pub struct Stats {
     #[uniffi(default = 0)]
     pub reindexing: u64,
     pub oldest: Option<i64>,
+    /// Pictures the model failed to describe three times; they wait for "Describe Again".
+    #[uniffi(default = 0)]
+    pub given_up: u64,
 }
 
 pub struct NewShot {
@@ -295,6 +298,7 @@ impl Store {
         let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::write(root.join(".metadata_never_index"), "");
         let db = Connection::open(root.join("index.sqlite"))?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // AIDEV-NOTE: secure_delete + FTS secure-delete: a deleted shot's text must not linger in free pages.
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
@@ -321,8 +325,7 @@ impl Store {
                id INTEGER PRIMARY KEY AUTOINCREMENT, start INTEGER NOT NULL, end INTEGER NOT NULL, app TEXT NOT NULL, bundle_id TEXT NOT NULL,
                title TEXT NOT NULL, url TEXT NOT NULL, private_time INTEGER NOT NULL, others TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS activity_time ON activity(start);
-             INSERT INTO fts(fts, rank) VALUES('secure-delete', 1);
-             PRAGMA user_version=1;",
+             INSERT INTO fts(fts, rank) VALUES('secure-delete', 1);",
         )?;
         // Added after the first release: which model made each picture's vector.
         let has: bool = db.query_row("SELECT COUNT(*) FROM pragma_table_info('shots') WHERE name='embed_model'", [], |r| r.get::<_, i64>(0))? > 0;
@@ -337,6 +340,15 @@ impl Store {
             if !has {
                 db.execute_batch(&format!("ALTER TABLE shots ADD COLUMN {col} TEXT;"))?;
             }
+        }
+        // AIDEV-NOTE: user_version 2 (0.1.26): a vector the describe pass failed to make was stamped with the model's name,
+        // AIDEV-NOTE: so it was never made again (afterimage-adi). Unstamped once, the re-embed pass makes them.
+        if version < 2 {
+            let has: bool = db.query_row("SELECT COUNT(*) FROM pragma_table_info('shots') WHERE name='embed_model'", [], |r| r.get::<_, i64>(0))? > 0;
+            if has {
+                db.execute("UPDATE shots SET embed_model='' WHERE indexed=1 AND embedding IS NULL AND COALESCE(embed_model,'')!=''", [])?;
+            }
+            db.execute_batch("PRAGMA user_version=2;")?;
         }
         // AIDEV-NOTE: `activity.call` (0.1.21): a microphone or camera was in use. `activity.url` holds the site's host only.
         let has: bool = db.query_row("SELECT COUNT(*) FROM pragma_table_info('activity') WHERE name='call'", [], |r| r.get::<_, i64>(0))? > 0;
@@ -378,6 +390,18 @@ impl Store {
 
     pub fn bump_attempts(&self, id: i64) -> Res<()> {
         self.db.execute("UPDATE shots SET attempts=attempts+1 WHERE id=?", [id]).map(|_| ())
+    }
+
+    /// Put undescribed pictures back in the queue with their tries cleared. `ids` empty: every one that was given up on.
+    /// Returns how many.
+    pub fn describe_again(&self, ids: &[i64]) -> Res<u64> {
+        let n = if ids.is_empty() {
+            self.db.execute("UPDATE shots SET attempts=0 WHERE indexed=0 AND attempts>0", [])?
+        } else {
+            let list = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            self.db.execute(&format!("UPDATE shots SET attempts=0 WHERE indexed=0 AND attempts>0 AND id IN ({list})"), [])?
+        };
+        Ok(n as u64)
     }
 
     fn blob(emb: Option<&[f32]>) -> Option<Vec<u8>> {
@@ -434,9 +458,11 @@ impl Store {
     const STALE: &'static str = "indexed=1 AND COALESCE(embed_model, ?1) != ?2";
 
     /// A described picture whose vector another model made: (shot, text body).
-    pub fn next_stale(&self, model: &str) -> Res<Option<(Shot, String)>> {
+    /// `not`: pictures passed over for now.
+    pub fn next_stale(&self, model: &str, not: &[i64]) -> Res<Option<(Shot, String)>> {
+        let not = not.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
         self.db
-            .query_row(&format!("SELECT {COLS}, s.lines FROM shots s WHERE {} ORDER BY taken_at, id LIMIT 1", Self::STALE), [crate::lm::FIRST_EMBED_MODEL, model], |r| {
+            .query_row(&format!("SELECT {COLS}, s.lines FROM shots s WHERE {} AND s.id NOT IN ({not}) ORDER BY taken_at, id LIMIT 1", Self::STALE), [crate::lm::FIRST_EMBED_MODEL, model], |r| {
                 let lines: Vec<IndexedLine> = serde_json::from_str(&r.get::<_, String>(LINES_COL)?).unwrap_or_default();
                 Ok((row_to_shot(&self.root, r)?, lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n")))
             })
@@ -548,11 +574,11 @@ impl Store {
 
     pub fn stats(&self) -> Res<Stats> {
         self.db.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(bytes),0),COALESCE(SUM(kept),0),COALESCE(SUM(hidden>0),0),COALESCE(SUM(indexed=0 AND attempts<3),0),MIN(taken_at) FROM shots",
+            "SELECT COUNT(*),COALESCE(SUM(bytes),0),COALESCE(SUM(kept),0),COALESCE(SUM(hidden>0),0),COALESCE(SUM(indexed=0 AND attempts<3),0),MIN(taken_at),COALESCE(SUM(indexed=0 AND attempts>=3),0) FROM shots",
             [],
             |r| {
                 let g = |i: usize| -> Res<u64> { Ok(r.get::<_, i64>(i)? as u64) };
-                Ok(Stats { count: g(0)?, bytes: g(1)?, kept: g(2)?, hidden: g(3)?, pending: g(4)?, reindexing: 0, oldest: r.get(5)? })
+                Ok(Stats { count: g(0)?, bytes: g(1)?, kept: g(2)?, hidden: g(3)?, pending: g(4)?, reindexing: 0, oldest: r.get(5)?, given_up: g(6)? })
             },
         )
     }
@@ -830,6 +856,53 @@ mod tests {
     }
 
     #[test]
+    fn pictures_given_up_on_can_be_described_again() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("Shots")).unwrap();
+        let mut s = Store::open(d.path()).unwrap();
+        let ids: Vec<i64> = (1..=4).map(|i| s.insert(&shot(d.path(), i, "x", 1)).unwrap()).collect();
+        for _ in 0..3 {
+            for id in &ids[..3] {
+                s.bump_attempts(*id).unwrap();
+            }
+        }
+        s.finish_index(ids[2], "done", "", &[], None, "", "m").unwrap();
+        let st = s.stats().unwrap();
+        assert_eq!((st.pending, st.given_up), (1, 2));
+        assert_eq!(s.next_pending(&[]).unwrap().unwrap().0.id, ids[3]);
+        // One by name, then the rest. A described picture is left alone.
+        assert_eq!(s.describe_again(&[ids[1], ids[2]]).unwrap(), 1);
+        assert_eq!((s.stats().unwrap().pending, s.stats().unwrap().given_up), (2, 1));
+        assert_eq!(s.describe_again(&[]).unwrap(), 1);
+        assert_eq!((s.stats().unwrap().pending, s.stats().unwrap().given_up), (3, 0));
+        assert_eq!(s.next_pending(&[]).unwrap().unwrap().0.id, ids[0]);
+    }
+
+    #[test]
+    fn a_vector_the_describe_pass_failed_to_make_is_made_again_after_upgrade() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("Shots")).unwrap();
+        let mut s = Store::open(d.path()).unwrap();
+        let (a, b, c) = (s.insert(&shot(d.path(), 1, "x", 1)).unwrap(), s.insert(&shot(d.path(), 2, "y", 1)).unwrap(), s.insert(&shot(d.path(), 3, "z", 1)).unwrap());
+        // As 0.1.25 left them: a failed vector stamped with the model.
+        s.finish_index(a, "", "", &[], None, "m", "viewer").unwrap();
+        s.finish_index(b, "", "", &[], Some(&[1.0, 0.0]), "m", "viewer").unwrap();
+        s.finish_index(c, "", "", &[], None, "", "viewer").unwrap();
+        s.db.execute_batch("PRAGMA user_version=1;").unwrap();
+        assert_eq!(s.stale_count("m").unwrap(), 1, "only the never-embedded one with no model named");
+        drop(s);
+        let s = Store::open(d.path()).unwrap();
+        assert_eq!(s.stale_count("m").unwrap(), 2);
+        assert_eq!(s.next_stale("m", &[]).unwrap().unwrap().0.id, a);
+        assert_eq!(s.next_stale("m", &[a]).unwrap().unwrap().0.id, c);
+        // Once only: a vector later given up on stays given up on.
+        s.set_embedding(a, None, "m").unwrap();
+        drop(s);
+        let s = Store::open(d.path()).unwrap();
+        assert_eq!(s.next_stale("m", &[]).unwrap().unwrap().0.id, c);
+    }
+
+    #[test]
     fn a_picture_remembers_which_models_worked_on_it() {
         let d = tempfile::tempdir().unwrap();
         let mut s = Store::open(d.path()).unwrap();
@@ -932,7 +1005,7 @@ mod tests {
             s.finish_index(id, "", "", &[], Some(&[1.0, 0.0]), "m", "viewer").unwrap();
         }
         assert_eq!(s.next_shallow().unwrap().unwrap().0.id, early);
-        assert_eq!(s.next_stale("other").unwrap().unwrap().0.id, early);
+        assert_eq!(s.next_stale("other", &[]).unwrap().unwrap().0.id, early);
     }
 
     #[test]
@@ -949,10 +1022,10 @@ mod tests {
         assert!(s.search(&Filter { text: "nomatch".into(), ..Default::default() }, Some(&near("other")), 10).unwrap().is_empty());
         // Until the pictures are remade for it, one at a time.
         assert_eq!(s.stale_count("other").unwrap(), 2);
-        let (stale, body) = s.next_stale("other").unwrap().unwrap();
+        let (stale, body) = s.next_stale("other", &[]).unwrap().unwrap();
         assert!(!body.is_empty(), "the text goes with it, for the new vector");
         s.set_embedding(stale.id, Some(&[1.0, 0.0]), "other").unwrap();
-        s.set_embedding(s.next_stale("other").unwrap().unwrap().0.id, None, "other").unwrap();
+        s.set_embedding(s.next_stale("other", &[]).unwrap().unwrap().0.id, None, "other").unwrap();
         assert_eq!((s.stale_count("other").unwrap(), s.stale_count("m").unwrap()), (0, 2));
         assert_eq!(s.search(&Filter { text: "nomatch".into(), ..Default::default() }, Some(&near("other")), 10).unwrap().len(), 1);
         assert_eq!(r.iter().map(|x| x.id).collect::<Vec<_>>(), [a]);
