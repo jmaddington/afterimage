@@ -1783,7 +1783,7 @@ fn index_loop(s: Arc<Shared>) {
             continue;
         }
         // New pictures first; then any whose search data an earlier model made.
-        let did = describe_one(&s).and_then(|did| if did { Ok(true) } else { reembed_one(&s) }).and_then(|did| if did { Ok(true) } else { deepen_one(&s) });
+        let did = describe_one(&s).and_then(|did| if did { Ok(true) } else { remake_or_deepen(&s) });
         s.describing.store(false, SeqCst);
         let nap = match did {
             Ok(true) => {
@@ -1797,6 +1797,23 @@ fn index_loop(s: Arc<Shared>) {
             }
         };
         std::thread::sleep(Duration::from_millis(nap));
+    }
+}
+
+/// Search data first, then the idle pass.
+// AIDEV-NOTE: they use different models: one that can't make search data mustn't keep the idle pass from its turn (#36).
+fn remake_or_deepen(s: &Shared) -> Result<bool, String> {
+    match reembed_one(s) {
+        Ok(true) => Ok(true),
+        Ok(false) => deepen_one(s),
+        Err(e) => match deepen_one(s) {
+            Ok(true) => {
+                log::warn!("search data not remade: {e} [AIMG-REEMBEDFAIL]");
+                Ok(true)
+            }
+            Ok(false) => Err(e),
+            Err(d) => Err(format!("{e}; {d}")),
+        },
     }
 }
 
@@ -3620,6 +3637,23 @@ mod tests {
         // Found by the fuller account's words, and done once.
         assert_eq!(e.search(Filter { text: "full".into(), ..Default::default() }, false, 5).unwrap().len(), 1);
         assert!(lock(&e.s.store).next_shallow().unwrap().is_none());
+        e.shutdown();
+    }
+
+    #[test]
+    fn the_second_pass_goes_on_when_search_data_cannot_be_remade() {
+        let said = r#"{"findings":[],"description":"a page about otters","tags":[]}"#;
+        let d = tempfile::tempdir().unwrap();
+        let c = Config { lm_url: fake_lm(said, 200), describe: DescribeWhen::Always, embed_model: "model-a".into(), idle_model: "m".into(), ..config(false) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c.clone(), Arc::new(FakeHost(Default::default()))).unwrap();
+        e.ingest(frame(1000));
+        wait(|| e.stats().unwrap().count == 1 && e.stats().unwrap().pending == 0);
+        // An embedding model that can't be loaded: the picture stays owed its vector.
+        e.set_config(Config { embed_model: "gone".into(), ..c });
+        assert_eq!(e.stats().unwrap().reindexing, 1);
+        e.set_idle(true);
+        wait(|| !e.list(Filter::default(), 5, 0).unwrap()[0].detail.is_empty());
+        assert_eq!(e.stats().unwrap().reindexing, 1);
         e.shutdown();
     }
 

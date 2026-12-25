@@ -72,7 +72,7 @@ pub fn thinking_room(level: &str) -> u32 {
 /// The least a model must be loaded with for the secret check and a brief description.
 pub const FLOOR: u32 = 8192;
 
-/// Whether a model loaded with `had` has to be loaded again before it is used.
+/// Whether a model that checks or describes pictures, loaded with `had`, has to be loaded again before it is used.
 // AIDEV-NOTE: only below FLOOR. A model another program loaded bigger or smaller than these settings would like is
 // AIDEV-NOTE: shared as it is: loading it again threw the other program's copy out, and it loaded its own back.
 fn too_small(had: Option<u32>) -> bool {
@@ -188,6 +188,9 @@ pub struct ModelInfo {
     /// How many requests it answers at once, as loaded. 1 when not loaded or not told.
     #[uniffi(default = 1)]
     pub parallel: u32,
+    /// The most context it can be loaded with, if the listing says.
+    #[uniffi(default = None)]
+    pub max_context: Option<u32>,
 }
 
 /// How much a description says and how much it is given to go on.
@@ -348,6 +351,7 @@ impl Lm {
                 loaded: m["loaded_instances"].as_array().is_some_and(|a| !a.is_empty()),
                 reasoning: m["capabilities"]["reasoning"]["allowed_options"].as_array().into_iter().flatten().filter_map(|o| o.as_str().map(str::to_owned)).collect(),
                 context: m["loaded_instances"].as_array().into_iter().flatten().filter_map(|i| i["config"]["context_length"].as_u64()).min().map(|c| c as u32),
+                max_context: m["max_context_length"].as_u64().map(|c| c.min(u32::MAX as u64) as u32),
                 parallel: m["loaded_instances"].as_array().into_iter().flatten().filter_map(|i| i["config"]["parallel"].as_u64()).min().map_or(1, |p| p.clamp(1, 16) as u32),
             })
             .collect())
@@ -373,20 +377,36 @@ impl Lm {
         // Thinking is written into the same space as the prompt and the answer.
         let room = effort(&self.effort, &m.reasoning).as_deref().map_or(0, thinking_room);
         let context = if room == 0 { context } else { [8192, 16_384, 32_768].into_iter().find(|c| *c >= context + room).unwrap_or(32_768) };
+        // AIDEV-NOTE: FLOOR is for the secret check. An embedding model needs only the size asked for, and many can't
+        // AIDEV-NOTE: have even that: held to more than its own most, it was loaded again for every picture (#36).
+        let context = if m.embedding { m.max_context.map_or(context, |most| context.min(most)) } else { context };
+        let small = |m: &ModelInfo| if m.embedding { m.context.is_some_and(|had| had < context) } else { too_small(m.context) };
+        let mut gone = false;
         if m.loaded {
             // AIDEV-NOTE: a model answers at the size it was loaded with. Below FLOOR the secret check itself would be
             // AIDEV-NOTE: cut off, so it is loaded again, whoever loaded it. At or above it, it is shared as it is.
-            if !too_small(m.context) {
+            if !small(m) {
                 return Ok(false);
             }
-            self.unload(key)?;
+            gone = !self.unload(key)?;
         }
         self.call("/api/v1/models/load", Some(&json!({"model": key, "context_length": context})), 180)?;
+        // AIDEV-NOTE: privacy-critical. "Not loaded" may only mean the unload went to another machine (a router): the
+        // AIDEV-NOTE: small copy may still be the one that answers, and would cut the secret check off.
+        if gone && !m.embedding && self.models()?.iter().any(|m| m.key == key && small(m)) {
+            return Err(LmError::Model(format!("{key} is loaded too small to check pictures, and couldn't be unloaded")));
+        }
         Ok(true)
     }
 
-    pub fn unload(&self, key: &str) -> Result<(), LmError> {
-        self.call("/api/v1/models/unload", Some(&json!({"instance_id": key})), 20).map(|_| ())
+    /// Returns false if it wasn't loaded in the first place, which is as good.
+    pub fn unload(&self, key: &str) -> Result<bool, LmError> {
+        match self.call("/api/v1/models/unload", Some(&json!({"instance_id": key})), 20) {
+            Ok(_) => Ok(true),
+            // `send` puts the status first.
+            Err(LmError::Model(why)) if why.starts_with("404:") => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn chat(&self, model: &str, messages: Value, max_tokens: u32, schema: Option<Value>, timeout: u64) -> Result<String, LmError> {
@@ -867,6 +887,92 @@ mod tests {
         assert_eq!(locate(&l, 0, "tuba", SecretKind::Password), vec![Hit { line: 1, range: 10..14, kind: SecretKind::Password, why: "model" }]);
         assert!(locate(&l, 1, "not there", SecretKind::Other).contains(&Hit { line: 1, range: 0..17, kind: SecretKind::Other, why: "model" }));
         assert!(locate(&l, 99, "nope", SecretKind::Other).is_empty());
+    }
+
+    /// LM Studio with one model loaded at `had`. It remembers a load, and refuses an unload with `unload` if that isn't
+    /// 200. `stuck`: the listing goes on showing the copy it had. Returns its address and the loads and unloads it was asked for, in order.
+    fn studio(kind: &'static str, had: u32, max: u32, unload: u16, stuck: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, Read, Write};
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            let mut had = Some(had);
+            for mut s in l.incoming().flatten() {
+                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                let (mut first, mut len) = (String::new(), 0);
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap() <= 2 { break; }
+                    if let Some(v) = h.to_lowercase().strip_prefix("content-length:") { len = v.trim().parse().unwrap(); }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let (code, out) = if first.contains("/models/unload") {
+                    log.lock().unwrap().push("unload".into());
+                    if unload == 200 { had = None; }
+                    (unload, json!({"error": {"message": "Model with instance identifier 'x' is not loaded."}}))
+                } else if first.contains("/models/load") {
+                    log.lock().unwrap().push(format!("load {}", body["context_length"]));
+                    if !stuck { had = body["context_length"].as_u64().map(|c| c as u32); }
+                    (200, json!({}))
+                } else {
+                    let loaded: Vec<Value> = had.iter().map(|c| json!({"id": "x", "config": {"context_length": c}})).collect();
+                    (200, json!({"models": [{"key": "x", "type": kind, "max_context_length": max, "loaded_instances": loaded}]}))
+                };
+                let out = out.to_string();
+                let _ = write!(s, "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len());
+            }
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn an_embedding_model_is_used_at_the_size_asked_for_or_the_most_it_can_have() {
+        // Loaded at the size asked for; bigger; and as big as it goes, which is smaller than asked for.
+        for (had, max) in [(2048, 2048), (4096, 32_768), (512, 512)] {
+            let (url, asked) = studio("embedding", had, max, 200, false);
+            assert!(!Lm::new(&url).unwrap().ensure_loaded("x", 2048).unwrap());
+            assert!(asked.lock().unwrap().is_empty(), "{had} of {max}: {asked:?}");
+        }
+        // Smaller than asked for, with room to grow: loaded again, once, and never past what it can have.
+        for (max, load) in [(32_768, "load 2048"), (1024, "load 1024")] {
+            let (url, asked) = studio("embedding", 512, max, 200, false);
+            let l = Lm::new(&url).unwrap();
+            assert!(l.ensure_loaded("x", 2048).unwrap());
+            assert!(!l.ensure_loaded("x", 2048).unwrap());
+            assert_eq!(*asked.lock().unwrap(), ["unload", load]);
+        }
+    }
+
+    #[test]
+    fn a_model_that_checks_pictures_is_still_loaded_again_when_too_small() {
+        let (url, asked) = studio("llm", 4096, 262_144, 200, false);
+        assert!(Lm::new(&url).unwrap().ensure_loaded("x", 8192).unwrap());
+        assert_eq!(*asked.lock().unwrap(), ["unload", "load 8192"]);
+    }
+
+    #[test]
+    fn a_model_already_gone_when_unloaded_is_loaded() {
+        for (kind, had, size) in [("llm", 4096, 8192), ("embedding", 512, 2048)] {
+            let (url, asked) = studio(kind, had, 32_768, 404, false);
+            assert!(Lm::new(&url).unwrap().ensure_loaded("x", size).unwrap());
+            assert_eq!(*asked.lock().unwrap(), ["unload".to_owned(), format!("load {size}")]);
+        }
+        // Any other refusal is still one.
+        let (url, asked) = studio("llm", 4096, 32_768, 500, false);
+        assert!(Lm::new(&url).unwrap().ensure_loaded("x", 8192).is_err());
+        assert_eq!(*asked.lock().unwrap(), ["unload"]);
+    }
+
+    #[test]
+    fn a_checking_model_that_stays_too_small_is_not_used() {
+        // "Not loaded", says the unload, and the small copy is still there: a secret check could be cut off in it.
+        let (url, _) = studio("llm", 4096, 32_768, 404, true);
+        assert!(Lm::new(&url).unwrap().ensure_loaded("x", 8192).is_err());
     }
 
     #[test]
