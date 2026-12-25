@@ -314,7 +314,8 @@ struct Shared {
     slots: Mutex<HashMap<String, (Instant, u32)>>,
     /// Pictures being described right now, so two describers never take the same one. Lock order: this, then store.
     describing_ids: Mutex<HashSet<i64>>,
-    /// Pictures whose description the model refused, set aside until another tells picture from model (`Suspects`).
+    /// The picture whose description the model refused, set aside until another tells picture from model (`Suspects`).
+    /// Lock order: describing_ids, this (or `embed_suspects`), then store.
     describe_suspects: Mutex<Suspects>,
     /// The same for vectors, with how many times each picture's has been refused while others were made. RAM only.
     embed_suspects: Mutex<Suspects>,
@@ -386,9 +387,10 @@ impl Engine {
     pub fn set_config(&self, config: Config) {
         // AIDEV-NOTE: lock order is store, then config. Held together so no entry can slip in between "off" and the clear.
         let store = lock(&self.s.store);
-        let changed = {
+        let (changed, embed_changed) = {
             let mut c = lock(&self.s.config);
-            let changed = c.model != config.model || c.lm_url != config.lm_url;
+            let moved = c.lm_url != config.lm_url;
+            let changed = (moved || c.model != config.model, moved || c.embed_model != config.embed_model);
             *c = config.clone();
             changed
         };
@@ -406,6 +408,14 @@ impl Engine {
             }
         }
         drop(store);
+        // After the store is let go: these are locked before it elsewhere.
+        if changed {
+            lock(&self.s.describe_suspects).forgive(&[]);
+        }
+        if embed_changed {
+            lock(&self.s.embed_suspects).forgive(&[]);
+            lock(&self.s.embed_refused).clear();
+        }
         self.s.wake.notify_all();
     }
 
@@ -651,6 +661,7 @@ impl Engine {
     /// Queue undescribed pictures again with their tries cleared: `ids`, or every one given up on when empty.
     pub fn describe_again(&self, ids: Vec<i64>) -> Result<u64, EngineError> {
         let n = lock(&self.s.store).describe_again(&ids)?;
+        lock(&self.s.describe_suspects).forgive(&ids);
         if n > 0 {
             self.s.host.library_changed();
         }
@@ -1655,27 +1666,40 @@ const RECENT_PER_FRAME: usize = 64;
 /// decides: made fine, and the refusal counts against the one set aside; refused too, and it was the model (an
 /// outage, a router with no backend) and nothing counts.
 // AIDEV-NOTE: before this, an outage used up every try of every picture it reached (afterimage-ocx: 917 in one day).
+// AIDEV-NOTE: with no next picture to decide, the one set aside is asked for again itself, after a wait that doubles
+// AIDEV-NOTE: up to an hour (afterimage-cgm). Nothing is counted: alone, it can't be told from a model in trouble.
 #[derive(Default)]
-struct Suspects {
-    ids: HashSet<i64>,
+struct Suspects(Option<Suspect>);
+struct Suspect {
+    id: i64,
+    wait: Duration,
+    again: Instant,
 }
 impl Suspects {
-    /// `id` was refused. True if another picture had been too: the model is at fault, and all are let back in.
+    /// `id` was refused. True if another picture had been too: the model is at fault, and both are let back in.
     fn refused(&mut self, id: i64) -> bool {
-        if self.ids.is_empty() || self.ids.contains(&id) {
-            self.ids.insert(id);
-            false
-        } else {
-            self.ids.clear();
-            true
-        }
+        let wait = match self.0.take() {
+            Some(x) if x.id != id => return true,
+            Some(x) => (x.wait * 2).min(Duration::from_secs(3600)),
+            None => Duration::from_secs(60),
+        };
+        self.0 = Some(Suspect { id, wait, again: Instant::now() + wait });
+        false
     }
-    /// Another picture went through: the ones set aside were at fault. They come back, to be counted.
-    fn cleared(&mut self) -> Vec<i64> {
-        self.ids.drain().collect()
+    /// `id` went through. The one set aside comes back; if that was another picture, it was at fault: to be counted.
+    fn cleared(&mut self, id: i64) -> Option<i64> {
+        self.0.take().map(|x| x.id).filter(|x| *x != id)
     }
-    fn passed_over(&self) -> Vec<i64> {
-        self.ids.iter().copied().collect()
+    /// Let back in, uncounted: something has changed, or the person asked. `ids` empty: whichever it is.
+    fn forgive(&mut self, ids: &[i64]) {
+        self.0.take_if(|x| ids.is_empty() || ids.contains(&x.id));
+    }
+    /// The next picture `find` gives when told what to leave out: any but the one set aside, or else that one, once
+    /// it has waited long enough.
+    fn next<T, E>(&self, taken: &[i64], find: impl Fn(&[i64]) -> Result<Option<T>, E>) -> Result<Option<T>, E> {
+        let Some(x) = &self.0 else { return find(taken) };
+        let found = find(&[taken, &[x.id]].concat())?;
+        if found.is_none() && Instant::now() >= x.again { find(taken) } else { Ok(found) }
     }
 }
 
@@ -1953,8 +1977,9 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
     }
     let (shot, body, _mine) = {
         let mut taken = lock(&s.describing_ids);
-        let ids: Vec<i64> = taken.iter().copied().chain(lock(&s.describe_suspects).passed_over()).collect();
-        let Some((shot, body)) = lock(&s.store).next_pending(&ids).map_err(|e| e.to_string())? else { return Ok(false) };
+        let ids: Vec<i64> = taken.iter().copied().collect();
+        let next = lock(&s.describe_suspects).next(&ids, |not| lock(&s.store).next_pending(not));
+        let Some((shot, body)) = next.map_err(|e| e.to_string())? else { return Ok(false) };
         taken.insert(shot.id);
         let id = shot.id;
         (shot, body, Mine(s, id))
@@ -2045,8 +2070,8 @@ fn describe_one(s: &Shared) -> Result<bool, String> {
     let emb = if c.embed_model.is_empty() { None } else { embed_shot(s, &l, &c, &shot, &d, &body).ok() };
     let emb_model = if emb.is_some() { c.embed_model.as_str() } else { "" };
     let done = lock(&s.store).finish_index(shot.id, &d, &more, &tags, emb.as_deref(), emb_model, &c.model).map_err(|e| e.to_string())?;
-    let blamed = lock(&s.describe_suspects).cleared();
-    for id in blamed {
+    let blamed = lock(&s.describe_suspects).cleared(shot.id);
+    if let Some(id) = blamed {
         let _ = lock(&s.store).bump_attempts(id);
     }
     Ok(done)
@@ -2208,8 +2233,8 @@ fn reembed_one(s: &Shared) -> Result<bool, String> {
     if !allowed || c.embed_model.is_empty() || s.busy.load(SeqCst) || !lock(&s.queue).frames.is_empty() {
         return Ok(false);
     }
-    let passed = lock(&s.embed_suspects).passed_over();
-    let Some((shot, body)) = lock(&s.store).next_stale(&c.embed_model, &passed).map_err(|e| e.to_string())? else { return Ok(false) };
+    let next = lock(&s.embed_suspects).next(&[], |not| lock(&s.store).next_stale(&c.embed_model, not));
+    let Some((shot, body)) = next.map_err(|e| e.to_string())? else { return Ok(false) };
     let (l, tape) = s.taped(&c);
     let l = l.map_err(|e| e.to_string())?;
     // Can't be loaded: nothing to do with this picture. Tried again later, nothing marked.
@@ -2226,9 +2251,10 @@ fn reembed_one(s: &Shared) -> Result<bool, String> {
         Ok(Some(e)) => {
             lock(&s.store).set_embedding(shot.id, Some(&e), &c.embed_model).map_err(|e| e.to_string())?;
             // AIDEV-NOTE: a picture refused while others are made gives up after three such refusals (afterimage-8am).
-            let blamed = lock(&s.embed_suspects).cleared();
+            let blamed = lock(&s.embed_suspects).cleared(shot.id);
             let mut refused = lock(&s.embed_refused);
-            for id in blamed {
+            refused.remove(&shot.id);
+            if let Some(id) = blamed {
                 let n = refused.entry(id).or_insert(0);
                 *n += 1;
                 if *n >= 3 {
@@ -3599,16 +3625,130 @@ mod tests {
     #[test]
     fn a_refusal_counts_against_a_picture_only_when_the_next_one_goes_through() {
         let mut s = Suspects::default();
+        let out = |s: &Suspects| s.0.as_ref().map(|x| x.id);
         // An outage: two pictures refused in turn. Neither is blamed, and both are let back in.
         assert!(!s.refused(1));
-        assert_eq!(s.passed_over(), [1]);
+        assert_eq!(out(&s), Some(1));
         assert!(s.refused(2));
-        assert!(s.passed_over().is_empty() && s.cleared().is_empty());
+        assert_eq!((out(&s), s.cleared(9)), (None, None));
         // One bad picture: refused, then another goes through. It alone is blamed.
         assert!(!s.refused(3));
         assert!(!s.refused(3), "the same picture again is no outage");
-        assert_eq!(s.cleared(), [3]);
-        assert!(s.passed_over().is_empty());
+        assert_eq!((s.cleared(9), out(&s)), (Some(3), None));
+        // Refused, then made itself: nothing to blame.
+        assert!(!s.refused(4));
+        assert_eq!((s.cleared(4), out(&s)), (None, None));
+    }
+
+    #[test]
+    fn a_picture_set_aside_is_asked_for_again_only_when_no_other_is_left_and_less_and_less_often() {
+        let mut s = Suspects::default();
+        let next = |s: &Suspects, all: &[i64], taken: &[i64]| s.next(taken, |not| Ok::<_, ()>(all.iter().copied().find(|i| !not.contains(i)))).unwrap();
+        s.refused(1);
+        assert_eq!((next(&s, &[1, 2], &[]), next(&s, &[1], &[])), (Some(2), None), "not before its time");
+        s.0.as_mut().unwrap().again = Instant::now();
+        assert_eq!((next(&s, &[1, 2], &[]), next(&s, &[1], &[]), next(&s, &[1], &[1])), (Some(2), Some(1), None));
+        let mut waits = vec![];
+        for _ in 0..8 {
+            waits.push(s.0.as_ref().unwrap().wait.as_secs());
+            s.refused(1);
+        }
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
+        // Asked for by name: only that one.
+        s.forgive(&[2]);
+        assert!(s.0.is_some());
+        s.forgive(&[1]);
+        assert!(s.0.is_none());
+    }
+
+    #[test]
+    fn a_lone_picture_refused_once_is_done_when_its_wait_is_over_and_nothing_is_held_against_it() {
+        let d = tempfile::tempdir().unwrap();
+        let to = refusing_first(1, DESCRIBING, refusing_first(2, "/v1/embeddings", fake_lm(OTTERS, 200)));
+        let c = Config { lm_url: to, embed_model: "model-a".into(), describe: DescribeWhen::Always, ..config(false) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c, Arc::new(FakeHost(Default::default()))).unwrap();
+        e.ingest(frame(1000));
+        let due = |which: &Mutex<Suspects>| {
+            wait(|| lock(which).0.is_some());
+            lock(which).0.as_mut().unwrap().again = Instant::now();
+        };
+        due(&e.s.describe_suspects);
+        wait(|| e.stats().unwrap().pending == 0);
+        due(&e.s.embed_suspects);
+        wait(|| e.stats().unwrap().reindexing == 0);
+        wait(|| lock(&e.s.embed_suspects).0.is_none());
+        assert!(lock(&e.s.embed_refused).is_empty());
+        assert_eq!(e.search(Filter { text: "zzz nothing in words".into(), ..Default::default() }, true, 5).unwrap().len(), 1);
+        e.shutdown();
+    }
+
+    /// `to`, but the first `n` requests with `mark` in them are refused, as by a server in trouble.
+    fn refusing_first(n: usize, mark: &'static str, to: String) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let (to, refused) = (to.clone(), refused.clone());
+                std::thread::spawn(move || {
+                    let (mut buf, mut chunk) = (Vec::new(), [0; 4096]);
+                    loop {
+                        let k = s.read(&mut chunk).unwrap_or(0);
+                        if k == 0 { return; }
+                        buf.extend_from_slice(&chunk[..k]);
+                        let Some(head) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let h = String::from_utf8_lossy(&buf[..head]).to_lowercase();
+                        let len: usize = h.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |v| v.trim().parse().unwrap());
+                        if buf.len() >= head + 4 + len { break; }
+                    }
+                    if String::from_utf8_lossy(&buf).contains(mark) && refused.fetch_add(1, SeqCst) < n {
+                        let _ = write!(s, "HTTP/1.1 503 X\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}");
+                        return;
+                    }
+                    let mut up = std::net::TcpStream::connect(to.trim_start_matches("http://")).unwrap();
+                    up.write_all(&buf).unwrap();
+                    let _ = std::io::copy(&mut up, &mut s);
+                });
+            }
+        });
+        url
+    }
+    const OTTERS: &str = r#"{"findings":[],"description":"a page about otters","tags":["otters"]}"#;
+    /// Only a request for a description is read as it is written.
+    const DESCRIBING: &str = "\"stream\"";
+
+    #[test]
+    fn a_lone_picture_set_aside_is_let_back_in_when_asked_or_when_the_server_changes() {
+        for ask in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let c = Config { lm_url: refusing_first(1, DESCRIBING, fake_lm(OTTERS, 200)), describe: DescribeWhen::Always, ..config(false) };
+            let e = Engine::new(d.path().to_string_lossy().into(), c.clone(), Arc::new(FakeHost(Default::default()))).unwrap();
+            e.ingest(frame(1000));
+            wait(|| lock(&e.s.describe_suspects).0.is_some());
+            if ask {
+                e.describe_again(vec![]).unwrap();
+            } else {
+                e.set_config(Config { lm_url: fake_lm(OTTERS, 200), ..c });
+            }
+            wait(|| e.stats().unwrap().pending == 0);
+            assert_eq!(e.list(Filter::default(), 1, 0).unwrap()[0].description, "a page about otters");
+            e.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_lone_vector_refused_is_made_when_the_server_changes() {
+        let d = tempfile::tempdir().unwrap();
+        // Refused while describing, then again by the re-embed pass.
+        let c = Config { lm_url: refusing_first(2, "/v1/embeddings", fake_lm(OTTERS, 200)), embed_model: "model-a".into(), describe: DescribeWhen::Always, ..config(false) };
+        let e = Engine::new(d.path().to_string_lossy().into(), c.clone(), Arc::new(FakeHost(Default::default()))).unwrap();
+        e.ingest(frame(1000));
+        wait(|| lock(&e.s.embed_suspects).0.is_some());
+        assert_eq!(e.stats().unwrap().reindexing, 1);
+        e.set_config(Config { lm_url: fake_lm(OTTERS, 200), ..c });
+        wait(|| e.stats().unwrap().reindexing == 0);
+        e.shutdown();
     }
 
     #[test]
